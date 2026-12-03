@@ -1,0 +1,219 @@
+# bx-monitor
+
+A BoxLang module that reports a server's health to a collector **you** host. It is **outbound only**: it opens no listener, adds no route and accepts no inbound connection. It makes HTTPS POSTs to one URL you configure, and that is all the network it uses. Everything it sends is documented in [docs/PROTOCOL.md](docs/PROTOCOL.md), and you can print it yourself with the [stub collector](#see-exactly-what-is-sent) before pointing it at anything real.
+
+It works in any BoxLang runtime (MiniServer, CommandBox, CLI, servlet, Lambda) because it pushes: only the collector has to be reachable, so servers behind NAT or a tunnel need nothing opened.
+
+What it reports:
+
+- **Registration** on startup: server name, environment, tags, host name, BoxLang / Java / OS versions, installed modules.
+- **A heartbeat** every 30 seconds (the collector can change the pace): JVM memory, thread count and CPU, the result of each health check, request counts and timings per route, and errors since the last heartbeat, redacted.
+- **A goodbye** on graceful shutdown, so a dashboard can tell "stopped" from "lost".
+
+The collector is a separate project (`bx-monitor-collector`). Anything that speaks the protocol will do.
+
+## Requirements
+
+BoxLang 1.19.0 or later. No other dependencies.
+
+## Install
+
+```bash
+install-bx-module bx-monitor
+```
+
+or, with CommandBox, `box install bx-monitor`. Until it is published, copy or link this folder into your BoxLang home's `modules` folder as `bx-monitor`.
+
+Installed but not configured, the module logs one line (`bx-monitor is disabled: no collectorUrl is set`) and does nothing else.
+
+## Configuration
+
+Settings go in `boxlang.json` under `modules.bxMonitor.settings`:
+
+```json
+{
+    "modules": {
+        "bxMonitor": {
+            "settings": {
+                "collectorUrl": "${env.BX_MONITOR_URL}",
+                "apiKey": "${env.BX_MONITOR_KEY}",
+                "serverName": "feedhouse-prod",
+                "environment": "production",
+                "tags": [ "boxexpress", "docker" ],
+                "datasources": [ "main" ],
+                "diskPaths": [ "/" ]
+            }
+        }
+    }
+}
+```
+
+Use `${env.NAME}` or `${env.NAME:default}` with a non-empty default. BoxLang 1.19 leaves `${env.NAME:}` (an empty default) and an unset `${env.NAME}` in place as literal text. bx-monitor treats a `collectorUrl` that still contains `${` as not configured and says so in the log, so a missing variable disables reporting rather than breaking anything.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `enabled` | `true` | `false` makes the module inert. |
+| `collectorUrl` | `""` | Base URL of your collector, for example `https://monitor.example.com`. A path prefix is kept. Empty, unresolved or not `http(s)` means inert. |
+| `apiKey` | `""` | Sent as `Authorization: Bearer <apiKey>`. |
+| `serverName` | `""` | Name shown by the collector. Empty means the host name. |
+| `environment` | `"production"` | Free text. |
+| `tags` | `[]` | Free text labels. |
+| `heartbeatIntervalSec` | `30` | Used until the collector's register response sets its own (5 to 3600 seconds). |
+| `timeoutMs` | `5000` | Connect and read timeout for every call to the collector. |
+| `datasources` | `[]` | Datasource names to ping before each heartbeat. |
+| `datasourceCheckSql` | `"SELECT 1"` | The ping. |
+| `diskPaths` | `[]` | Paths whose free space is checked. |
+| `diskDegradedPct` | `10` | Below this percentage free the check is `degraded`. |
+| `diskDownPct` | `3` | Below this percentage free the check is `down`. |
+| `checkTimeoutMs` | `5000` | Each check's own time limit. |
+| `captureErrors` | `true` | `false` reports no errors at all. |
+| `errorDetail` | `"redacted"` | `"full"`, `"redacted"` or `"none"`. See [Redaction](#redaction). |
+| `redactKeys` | `password`, `passwd`, `secret`, `token`, `apikey`, `api_key`, `authorization`, `cookie`, `session`, `ssn` | Names whose values are never sent. |
+| `redactPatterns` | `[]` | Extra regular expressions (Java syntax); every match becomes `[redacted]`. |
+| `maxStackFrames` | `40` | Stack traces are cut to this many lines. |
+| `maxBufferedErrors` | `500` | Errors held between heartbeats. When full, the oldest is dropped and counted. |
+| `maxRoutesPerHeartbeat` | `50` | The busiest routes are listed; the rest are summed as `<other>`. |
+| `agentIdFile` | `""` | Where the agent id is kept. Empty means `<BoxLang home>/bx-monitor/agent-id`. |
+
+## See exactly what is sent
+
+`examples/stub-collector.bxs` is a stand-in collector that prints every request it receives:
+
+```bash
+boxlang examples/stub-collector.bxs 8089 5
+```
+
+Set `collectorUrl` to `http://127.0.0.1:8089`, start your server, and read the output. The second argument is the heartbeat interval the stub asks for, in seconds.
+
+The three payloads, in full, are in [docs/PROTOCOL.md](docs/PROTOCOL.md). In short:
+
+| Call | When | Contains |
+|---|---|---|
+| `POST /api/v1/register` | Startup, and when the collector no longer knows this server | agent id, name, environment, tags, host name, BoxLang / Java / OS versions, runtime type, module names and versions, start time |
+| `POST /api/v1/heartbeat` | Every interval | uptime, JVM heap / non-heap / threads / CPU, check results, request counts and percentiles per route (only when requests were seen), errors, count of dropped errors |
+| `POST /api/v1/deregister` | Graceful shutdown | agent id and `"reason": "shutdown"` |
+
+What is never sent: request or response bodies, headers, cookies, form fields, query strings, session or application data, environment variables, source code. An error's context holds the route and HTTP method and nothing else, unless you add to it yourself with `monitorCaptureException()`.
+
+## Redaction
+
+Errors are the one place application data could leak, so they are redacted before they leave. `errorDetail` chooses how much is sent:
+
+| `errorDetail` | Sent for each error |
+|---|---|
+| `"redacted"` (default) | type, fingerprint, time, and the message, detail, stack trace and context after redaction |
+| `"none"` | type, fingerprint and time only. Message, detail and stack trace are empty, context is `{}` |
+| `"full"` | everything as it was thrown, **unredacted**. Stack traces are still cut to `maxStackFrames` |
+
+In `"redacted"` mode:
+
+- **Struct keys.** In the error's context, any key that contains a `redactKeys` entry, in any letter case, has its value replaced with `[redacted]`, at any depth. Matching is by substring, so `dbPassword` and `X-Api_Key` are caught. So is `sessionCount`: over-redacting is the intended failure mode.
+- **Query strings.** Every value after `?` or `&` is replaced: `/a?id=42&q=x` becomes `/a?id=[redacted]&q=[redacted]`.
+- **`key=value` and `key: value` in text**, for every `redactKeys` entry, including quoted JSON values and `Authorization` headers with their scheme.
+- **Bearer tokens** anywhere in text.
+- **Your own patterns.** Each `redactPatterns` entry is applied to the message, detail, stack trace and every string in the context. A pattern that doesn't compile is skipped.
+
+For example, this error
+
+```text
+message: login failed password=hunter2 for bob
+detail:  GET /login?email=bob@example.com&next=/home
+context: { route: "POST /login", apiToken: "abc123" }
+```
+
+is sent as
+
+```text
+message: login failed password=[redacted] for bob
+detail:  GET /login?email=[redacted]&next=[redacted]
+context: { route: "POST /login", apiToken: "[redacted]" }
+```
+
+Limits worth knowing: redaction is pattern matching, so a secret in free text with no recognisable key next to it (`the code is 8841`) is not caught unless a `redactPatterns` entry matches it. If that worries you, use `errorDetail: "none"`. Contexts are walked six levels deep and 500 values wide; anything beyond is replaced with `[truncated]`. Strings are cut at 8000 characters.
+
+The **fingerprint** groups repeats of the same error: a SHA-1 of the exception type and the first five application frames of its stack. Runtime, JDK and web-server frames are skipped (every `throw` shares them); when a stack has no application frames, they are used without line numbers.
+
+## Health checks
+
+Built in: one check per `datasources` entry (`datasource:<name>`) and per `diskPaths` entry (`disk:<path>`). Add your own from anywhere in your app:
+
+```js
+monitorRegisterCheck( "queue", () => {
+	var waiting = queueDepth()
+	return { status: waiting < 100 ? "ok" : "degraded", detail: "#waiting# waiting" }
+} )
+```
+
+The function returns `{ status: "ok" | "degraded" | "down", detail: "" }`. A check that throws, returns anything else, or runs past `checkTimeoutMs` is reported `down`. A check that is still running from the previous heartbeat is not started again. The heartbeat's overall `status` is the worst check; with no checks it is `ok`.
+
+## Reporting an error you caught
+
+Unhandled request errors are captured automatically. For one you handled yourself:
+
+```js
+try {
+	syncFeeds()
+} catch ( any e ) {
+	monitorCaptureException( e, { job: "syncFeeds" } )
+}
+```
+
+Both functions do nothing when the module is disabled, so you can leave the calls in place everywhere.
+
+## How it works
+
+- **One background thread** does all the network I/O. `onRuntimeStart` starts it; the module's `onUnload` stops it and sends the goodbye with a 2 second limit.
+- **Your request threads only write to memory.** The runtime's `onRequestStart` / `onRequestEnd` / `onError` events (and BoxExpress's `onExpressRequestStart` / `onExpressRequestEnd` / `onExpressError` when it announces them) add to a per-route histogram and a bounded error queue. Every one of those calls is wrapped so nothing it does can throw into your app. Redacting and fingerprinting an error happens later, on the background thread.
+- **Bounded memory.** Request timings are a fixed-size histogram per route, never a list of requests. At most ten times `maxRoutesPerHeartbeat` routes are tracked; more are counted as `<other>`. At most `maxBufferedErrors` errors are held.
+- **Collector down?** The wait between attempts doubles from 5 seconds to a 5 minute cap. Request stats for the missed intervals are merged into the next heartbeat that gets through; errors wait in their queue. Your app is not told and does not notice.
+- **Collector answers** `409` (it no longer knows this server): register again, resend. `401` or `426`: logged once at ERROR, then retried every 5 minutes. `413`: resent without error bodies, then without errors.
+
+### What it costs
+
+Measured on BoxLang 1.19.0 MiniServer on an Apple-silicon Mac with `scripts/measure-overhead.sh` (three runs each after a warm-up; 300 requests per run) and `tests/specs/NeverHurtSpec.bx`. The "black hole" is a collector that accepts the connection and never answers, the worst case.
+
+| | Not installed | Installed, disabled | Reporting to a black hole |
+|---|---|---|---|
+| Launch to first answered request | 697–728 ms | 742–789 ms | 778–801 ms |
+| Mean request time (trivial page, over loopback) | 1.09–1.17 ms | 1.18–1.28 ms | 1.34–1.88 ms |
+
+So installing the module adds roughly 50 to 80 ms to startup (BoxLang loading the module), and a dead collector adds nothing a request waits on. In-process, timing a request takes about 45 microseconds and capturing an error about 0.35 ms. The request means above differ by less than the run-to-run noise of the measurement, so read them as "a fraction of a millisecond at most", not as exact figures. The first start after installing or upgrading is slower by a few hundred milliseconds while BoxLang compiles the module.
+
+### Verified on a real runtime
+
+On BoxLang 1.19.0 (`scripts/e2e.sh` runs this against MiniServer):
+
+- `onRuntimeStart` reaches the module, and the request and error events fire on MiniServer with and without an `Application.bx`.
+- `onError` is not followed by `onRequestEnd`, so a failed request is recorded from `onError`.
+- CLI scripts also announce request events; they are not counted as requests.
+- Listening for BoxExpress's events when BoxExpress isn't installed is harmless.
+
+## Agent id
+
+The collector knows a server by an agent id, a UUID generated on first start and kept in `agentIdFile` so it survives restarts. Deleting the file makes the server look new.
+
+Where the file can't be written (Lambda, a read-only filesystem), the id is derived from `serverName` and `environment` instead, and the module logs that it did so. That id is stable but not unique: **two servers with the same name and environment will share it** and appear as one. Give them different names, or point `agentIdFile` at somewhere writable.
+
+## Limitations
+
+- p50 and p95 are the upper bound of a histogram bucket (a 12 ms request reports as 15 ms), not exact values.
+- Without BoxExpress's events, a route is the HTTP method and script path (`GET /index.bxm`), so an app that puts ids in the path produces many routes; the route cap keeps that bounded.
+- A request for a missing template raises `onError` in BoxLang, so it is counted and reported as an error.
+- A short CLI script registers on every run. Set `enabled` to `false` for CLI use if that is noise.
+- `runtimeType` is `miniserver`, `commandbox`, `cli`, `servlet`, `lambda` or `unknown`. Only `miniserver` and `cli` have been checked on a real runtime.
+- BoxExpress's `onExpress*` events didn't exist when this was written. The listeners read `route`, `method`, `statusCode` and `exception` from the event and fall back to the runtime's events when those aren't there.
+- CommandBox, servlet containers and Lambda have not been tested.
+
+## Development
+
+```bash
+box install
+bash scripts/test.sh
+bash scripts/e2e.sh
+```
+
+`scripts/test.sh` runs the TestBox specs twice, in a plain BoxLang home and in one with `bx-compat-cfml`. `scripts/e2e.sh` installs this checkout into a scratch home, runs MiniServer against the stub collector, and fails unless a register, a heartbeat and a deregister arrived and no secret from a deliberately failing request did.
+
+## License
+
+MIT
