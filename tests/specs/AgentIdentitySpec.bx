@@ -1,0 +1,81 @@
+class extends="testbox.system.BaseSpec" {
+
+	variables.UUID_PATTERN = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+
+	function make( required string file, string serverName = "web-1", string environment = "production" ) {
+		return new bxModules.bxMonitor.models.AgentIdentity( { agentIdFile: arguments.file, serverName: arguments.serverName, environment: arguments.environment } )
+	}
+
+	function run() {
+
+		describe( "AgentIdentity", () => {
+
+			beforeEach( () => {
+				variables.folder = getTempDirectory() & "bx-monitor-spec-" & createUUID()
+				directoryCreate( variables.folder )
+			} )
+
+			afterEach( () => {
+				directoryDelete( variables.folder, true )
+			} )
+
+			it( "generates a UUID and writes it to agentIdFile", () => {
+				var path = variables.folder & "/agent-id"
+				var identity = make( path )
+				expect( identity.get() ).toMatch( UUID_PATTERN )
+				expect( trim( fileRead( path ) ) ).toBe( identity.get() )
+				expect( identity.source() ).toBe( "file" )
+			} )
+
+			it( "reuses the id on the next start", () => {
+				var path = variables.folder & "/agent-id"
+				expect( make( path ).get() ).toBe( make( path ).get() )
+			} )
+
+			it( "returns the same id every time it is asked", () => {
+				var identity = make( variables.folder & "/agent-id" )
+				expect( identity.get() ).toBe( identity.get() )
+			} )
+
+			it( "creates missing parent folders", () => {
+				var path = variables.folder & "/a/b/agent-id"
+				var identity = make( path )
+				expect( identity.source() ).toBe( "file" )
+				expect( fileExists( path ) ).toBeTrue()
+			} )
+
+			it( "replaces a file whose content is not a UUID", () => {
+				var path = variables.folder & "/agent-id"
+				fileWrite( path, "garbage" )
+				var identity = make( path )
+				expect( identity.get() ).toMatch( UUID_PATTERN )
+				expect( trim( fileRead( path ) ) ).toBe( identity.get() )
+			} )
+
+			it( "derives a stable id when the file cannot be written", () => {
+				fileWrite( variables.folder & "/blocker", "a file, not a folder" )
+				var path = variables.folder & "/blocker/agent-id"
+				var first = make( path )
+				expect( first.source() ).toBe( "derived" )
+				expect( first.get() ).toMatch( UUID_PATTERN )
+				expect( make( path ).get() ).toBe( first.get() )
+				expect( make( path, "web-1", "staging" ).get() ).notToBe( first.get() )
+				expect( make( path, "web-2" ).get() ).notToBe( first.get() )
+			} )
+
+			it( "defaults to a file in the BoxLang home", () => {
+				var identity = new bxModules.bxMonitor.models.AgentIdentity( { agentIdFile: "", serverName: "", environment: "production" } )
+				expect( identity.path() ).toInclude( "bx-monitor" )
+				expect( identity.path() ).toInclude( server.boxlang.runtimeHome )
+			} )
+
+			it( "uses the hostname when serverName is empty", () => {
+				var identity = new bxModules.bxMonitor.models.AgentIdentity( { agentIdFile: variables.folder & "/agent-id", serverName: "", environment: "production" } )
+				expect( len( identity.serverName() ) ).toBeGT( 0 )
+			} )
+
+		} )
+
+	}
+
+}

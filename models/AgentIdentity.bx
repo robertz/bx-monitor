@@ -1,0 +1,91 @@
+/**
+ * The agent id the collector knows this server by. Generated once and kept in
+ * a file so it survives restarts. Where the file can't be written (Lambda, a
+ * read-only filesystem) the id is derived from the server name and
+ * environment instead, which is stable but not unique: two servers sharing
+ * both would share an id.
+ */
+class {
+
+	static {
+		UUID_PATTERN = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+	}
+
+	function init( required struct settings, any log ) {
+		variables.log = arguments.log ?: javacast( "null", "" )
+		variables.environment = toString( arguments.settings.environment ?: "" )
+		variables.name = trim( toString( arguments.settings.serverName ?: "" ) )
+		if ( !len( variables.name ) ) {
+			variables.name = hostName()
+		}
+		variables.file = trim( toString( arguments.settings.agentIdFile ?: "" ) )
+		if ( !len( variables.file ) ) {
+			variables.file = server.boxlang.runtimeHome & "/bx-monitor/agent-id"
+		}
+		variables.id = ""
+		variables.from = ""
+		return this
+	}
+
+	string function get() {
+		if ( !len( variables.id ) ) {
+			resolve()
+		}
+		return variables.id
+	}
+
+	/** "file" or "derived" */
+	string function source() {
+		get()
+		return variables.from
+	}
+
+	string function path() {
+		return variables.file
+	}
+
+	string function serverName() {
+		return variables.name
+	}
+
+	string function hostName() {
+		try {
+			return createObject( "java", "java.net.InetAddress" ).getLocalHost().getHostName()
+		} catch ( any e ) {
+			return "unknown-host"
+		}
+	}
+
+	private void function resolve() {
+		try {
+			var Files = createObject( "java", "java.nio.file.Files" )
+			var target = createObject( "java", "java.nio.file.Paths" ).get( variables.file, [] )
+			if ( Files.isRegularFile( target, [] ) ) {
+				var stored = lCase( trim( Files.readString( target ) ) )
+				if ( reFind( static.UUID_PATTERN, stored ) ) {
+					variables.id = stored
+					variables.from = "file"
+					return
+				}
+			}
+			var fresh = lCase( createObject( "java", "java.util.UUID" ).randomUUID().toString() )
+			if ( !isNull( target.getParent() ) ) {
+				Files.createDirectories( target.getParent(), [] )
+			}
+			Files.writeString( target, fresh, [] )
+			variables.id = fresh
+			variables.from = "file"
+		} catch ( any e ) {
+			var seed = "#variables.name#|#variables.environment#"
+			variables.id = lCase( createObject( "java", "java.util.UUID" ).nameUUIDFromBytes( seed.getBytes( "UTF-8" ) ).toString() )
+			variables.from = "derived"
+			if ( !isNull( variables.log ) ) {
+				try {
+					variables.log.warn( "bx-monitor: could not write the agent id to #variables.file# (#e.message#). Using an id derived from the server name and environment; servers that share both will share it." )
+				} catch ( any ignored ) {
+				}
+			}
+		}
+	}
+
+}
