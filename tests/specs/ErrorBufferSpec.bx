@@ -1,0 +1,240 @@
+class extends="testbox.system.BaseSpec" {
+
+	function make( struct overrides = {} ) {
+		var settings = {
+			errorDetail       : "redacted",
+			redactKeys        : [ "password", "token" ],
+			redactPatterns    : [],
+			maxBufferedErrors : 500,
+			maxStackFrames    : 40
+		}
+		settings.append( arguments.overrides, true )
+		return new bxModules.bxMonitor.models.ErrorBuffer( settings, new bxModules.bxMonitor.models.Redactor( settings ) )
+	}
+
+	function messages( required array errors ) {
+		return arguments.errors.map( ( entry ) => entry.message )
+	}
+
+	function run() {
+
+		describe( "ErrorBuffer", () => {
+
+			describe( "the bound", () => {
+
+				it( "keeps at most maxBufferedErrors, dropping the oldest and counting them", () => {
+					var buffer = make( { maxBufferedErrors: 3 } )
+					for ( var i = 1; i <= 5; i++ ) {
+						buffer.capture( { message: "m#i#" } )
+					}
+					expect( buffer.size() ).toBe( 3 )
+					var drained = buffer.drain()
+					expect( messages( drained.errors ) ).toBe( [ "m3", "m4", "m5" ] )
+					expect( drained.dropped ).toBe( 2 )
+				} )
+
+				it( "drain empties the buffer and resets the drop count", () => {
+					var buffer = make( { maxBufferedErrors: 1 } )
+					buffer.capture( { message: "a" } )
+					buffer.capture( { message: "b" } )
+					buffer.drain()
+					var again = buffer.drain()
+					expect( again.errors ).toBeEmpty()
+					expect( again.dropped ).toBe( 0 )
+					expect( buffer.size() ).toBe( 0 )
+				} )
+
+				it( "restore puts errors back ahead of newer ones and re-applies the bound", () => {
+					var buffer = make( { maxBufferedErrors: 3 } )
+					buffer.capture( { message: "a" } )
+					buffer.capture( { message: "b" } )
+					var first = buffer.drain()
+					buffer.capture( { message: "c" } )
+					buffer.capture( { message: "d" } )
+					buffer.restore( first.errors, first.dropped )
+					var drained = buffer.drain()
+					expect( messages( drained.errors ) ).toBe( [ "b", "c", "d" ] )
+					expect( drained.dropped ).toBe( 1 )
+				} )
+
+				it( "restore adds the earlier drop count back", () => {
+					var buffer = make()
+					buffer.restore( [], 4 )
+					expect( buffer.drain().dropped ).toBe( 4 )
+				} )
+
+			} )
+
+			describe( "fingerprints", () => {
+
+				var nl = char( 10 )
+				var header = "some.Exception: a message that changes 123" & nl
+				var internal = "	at ortus.boxlang.runtime.X.call(X.java:10)" & nl
+				var app = "	at boxgenerated.templates.app.Feed$bx._invoke(/app/models/Feed.bx:22)" & nl
+
+				it( "is 40 hex characters", () => {
+					expect( make().fingerprint( "database", header & app ) ).toMatch( "^[0-9a-f]{40}$" )
+				} )
+
+				it( "ignores line numbers in internal frames", () => {
+					var buffer = make()
+					var other = replace( internal, ":10", ":99" )
+					expect( buffer.fingerprint( "database", header & internal & app ) )
+						.toBe( buffer.fingerprint( "database", header & other & app ) )
+				} )
+
+				it( "ignores line numbers when every frame is internal", () => {
+					var buffer = make()
+					expect( buffer.fingerprint( "database", header & internal ) )
+						.toBe( buffer.fingerprint( "database", header & replace( internal, ":10", ":99" ) ) )
+				} )
+
+				it( "ignores the message line", () => {
+					var buffer = make()
+					expect( buffer.fingerprint( "database", header & app ) )
+						.toBe( buffer.fingerprint( "database", "some.Exception: another message 456" & nl & app ) )
+				} )
+
+				it( "changes when an app frame's line changes", () => {
+					var buffer = make()
+					expect( buffer.fingerprint( "database", header & app ) )
+						.notToBe( buffer.fingerprint( "database", header & replace( app, ":22", ":23" ) ) )
+				} )
+
+				it( "changes with the type", () => {
+					var buffer = make()
+					expect( buffer.fingerprint( "database", header & app ) ).notToBe( buffer.fingerprint( "expression", header & app ) )
+				} )
+
+				it( "tells apart two throws that share the same runtime frames", () => {
+					var buffer = make()
+					var other = replace( app, "Feed", "Login", "all" )
+					expect( buffer.fingerprint( "application", header & internal & app ) )
+						.notToBe( buffer.fingerprint( "application", header & internal & other ) )
+				} )
+
+				it( "only looks at the first 5 app frames", () => {
+					var buffer = make()
+					var five = ""
+					for ( var i = 1; i <= 5; i++ ) {
+						five &= "	at app.Frame#i#.run(/app/Frame#i#.bx:#i#)" & nl
+					}
+					expect( buffer.fingerprint( "t", header & five & "	at app.Sixth.run(/app/Sixth.bx:6)" ) )
+						.toBe( buffer.fingerprint( "t", header & five & "	at app.Other.run(/app/Other.bx:9)" ) )
+				} )
+
+				it( "copes with an empty stack", () => {
+					expect( make().fingerprint( "t", "" ) ).toMatch( "^[0-9a-f]{40}$" )
+				} )
+
+			} )
+
+			describe( "capture", () => {
+
+				it( "records a caught exception with type, message, detail, context and a truncated stack", () => {
+					var buffer = make( { maxStackFrames: 5 } )
+					try {
+						throw( type = "Custom.Thing", message = "boom", detail = "why" )
+					} catch ( any e ) {
+						buffer.capture( e, { route: "GET /x" } )
+					}
+					var entry = buffer.drain().errors[ 1 ]
+					expect( entry.type ).toBe( "Custom.Thing" )
+					expect( entry.message ).toBe( "boom" )
+					expect( entry.detail ).toBe( "why" )
+					expect( entry.context.route ).toBe( "GET /x" )
+					expect( listLen( entry.stackTrace, char( 10 ) ) ).toBeLTE( 5 )
+					expect( entry.stackTrace ).toInclude( "boom" )
+					expect( entry.occurredAt ).toMatch( "^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$" )
+					expect( entry.fingerprint ).toMatch( "^[0-9a-f]{40}$" )
+				} )
+
+				it( "gives the same fingerprint to the same throw site with different messages", () => {
+					var buffer = make()
+					for ( var i = 1; i <= 2; i++ ) {
+						try {
+							throw( type = "Custom.Thing", message = "boom #i#" )
+						} catch ( any e ) {
+							buffer.capture( e )
+						}
+					}
+					var errors = buffer.drain().errors
+					expect( errors[ 1 ].fingerprint ).toBe( errors[ 2 ].fingerprint )
+				} )
+
+				it( "uses the Java class when an exception has no type", () => {
+					var buffer = make()
+					try {
+						createObject( "java", "java.lang.Integer" ).parseInt( "x" )
+					} catch ( any e ) {
+						buffer.capture( e )
+					}
+					expect( buffer.drain().errors[ 1 ].type ).toBe( "java.lang.NumberFormatException" )
+				} )
+
+				it( "redacts what it stores", () => {
+					var buffer = make()
+					buffer.capture( { message: "login password=hunter2", stackTrace: "x: token=abc" }, { token: "t", page: 2 } )
+					var entry = buffer.drain().errors[ 1 ]
+					expect( entry.message ).toBe( "login password=[redacted]" )
+					expect( entry.stackTrace ).notToInclude( "abc" )
+					expect( entry.context.token ).toBe( "[redacted]" )
+					expect( entry.context.page ).toBe( 2 )
+				} )
+
+				it( "errorDetail none keeps type, fingerprint and occurredAt only", () => {
+					var buffer = make( { errorDetail: "none" } )
+					buffer.capture( { type: "database", message: "secret stuff", detail: "d", stackTrace: "	at app.A.b(/app/A.bx:1)" }, { a: 1 } )
+					var entry = buffer.drain().errors[ 1 ]
+					expect( entry.type ).toBe( "database" )
+					expect( entry.fingerprint ).toMatch( "^[0-9a-f]{40}$" )
+					expect( entry.occurredAt ).notToBe( "" )
+					expect( entry.message ).toBe( "" )
+					expect( entry.detail ).toBe( "" )
+					expect( entry.stackTrace ).toBe( "" )
+					expect( entry.context ).toBeEmpty()
+				} )
+
+				it( "never throws on a string", () => {
+					var buffer = make()
+					buffer.capture( "just text" )
+					var entry = buffer.drain().errors[ 1 ]
+					expect( entry.message ).toBe( "just text" )
+					expect( entry.type ).toBe( "unknown" )
+				} )
+
+				it( "never throws on null", () => {
+					var buffer = make()
+					buffer.capture( javacast( "null", "" ) )
+					expect( buffer.drain().errors[ 1 ].type ).toBe( "unknown" )
+				} )
+
+				it( "never throws on an empty struct", () => {
+					var buffer = make()
+					buffer.capture( {} )
+					expect( buffer.size() ).toBe( 1 )
+				} )
+
+				it( "never throws on a raw Java exception", () => {
+					var buffer = make()
+					buffer.capture( createObject( "java", "java.lang.RuntimeException" ).init( "raw" ) )
+					var entry = buffer.drain().errors[ 1 ]
+					expect( entry.type ).toBe( "java.lang.RuntimeException" )
+					expect( entry.message ).toBe( "raw" )
+				} )
+
+				it( "never throws on a context that is not a struct's worth of simple values", () => {
+					var buffer = make()
+					var loop = {}
+					loop.self = loop
+					buffer.capture( { message: "m" }, loop )
+					expect( buffer.size() ).toBe( 1 )
+				} )
+
+			} )
+
+		} )
+
+	}
+
+}

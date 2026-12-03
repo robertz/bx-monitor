@@ -1,0 +1,147 @@
+class extends="testbox.system.BaseSpec" {
+
+	function make( numeric maxRoutes = 50 ) {
+		return new bxModules.bxMonitor.models.MetricsBuffer( { maxRoutesPerHeartbeat: arguments.maxRoutes } )
+	}
+
+	function recordMany( required any buffer, required string route, required numeric times, required numeric ms, boolean isError = false ) {
+		for ( var i = 1; i <= arguments.times; i++ ) {
+			arguments.buffer.record( arguments.route, arguments.ms, arguments.isError )
+		}
+	}
+
+	function run() {
+
+		describe( "MetricsBuffer", () => {
+
+			it( "take returns null when nothing was recorded", () => {
+				expect( isNull( make().take() ) ).toBeTrue()
+			} )
+
+			it( "counts requests and errors", () => {
+				var buffer = make()
+				buffer.record( "GET /a", 5 )
+				buffer.record( "GET /a", 5 )
+				buffer.record( "GET /b", 5, true )
+				var summary = buffer.summarize( buffer.take() )
+				expect( summary.count ).toBe( 3 )
+				expect( summary.errorCount ).toBe( 1 )
+			} )
+
+			it( "computes p50 and p95 on a known set", () => {
+				var buffer = make()
+				recordMany( buffer, "GET /a", 90, 10 )
+				recordMany( buffer, "GET /a", 5, 100 )
+				recordMany( buffer, "GET /a", 5, 1000 )
+				var summary = buffer.summarize( buffer.take() )
+				expect( summary.p50Ms ).toBe( 10 )
+				expect( summary.p95Ms ).toBe( 100 )
+			} )
+
+			it( "puts p95 in the slow bucket when more than 5% are slow", () => {
+				var buffer = make()
+				recordMany( buffer, "GET /a", 94, 10 )
+				recordMany( buffer, "GET /a", 6, 1000 )
+				expect( buffer.summarize( buffer.take() ).p95Ms ).toBe( 1000 )
+			} )
+
+			it( "reports the bucket's upper bound", () => {
+				var buffer = make()
+				buffer.record( "GET /a", 12 )
+				expect( buffer.summarize( buffer.take() ).p50Ms ).toBe( 15 )
+			} )
+
+			it( "reports 60000 for anything slower than a minute", () => {
+				var buffer = make()
+				buffer.record( "GET /a", 500000 )
+				expect( buffer.summarize( buffer.take() ).p95Ms ).toBe( 60000 )
+			} )
+
+			it( "reports per-route counts, errors and p95, busiest first", () => {
+				var buffer = make()
+				recordMany( buffer, "GET /slow", 2, 900 )
+				recordMany( buffer, "GET /fast", 5, 2 )
+				buffer.record( "GET /slow", 900, true )
+				var routes = buffer.summarize( buffer.take() ).byRoute
+				expect( routes.len() ).toBe( 2 )
+				expect( routes[ 1 ] ).toBe( { route: "GET /fast", count: 5, errorCount: 0, p95Ms: 2 } )
+				expect( routes[ 2 ] ).toBe( { route: "GET /slow", count: 3, errorCount: 1, p95Ms: 1000 } )
+			} )
+
+			it( "folds routes beyond maxRoutesPerHeartbeat into <other>", () => {
+				var buffer = make( 2 )
+				recordMany( buffer, "r1", 5, 10 )
+				recordMany( buffer, "r2", 4, 10 )
+				recordMany( buffer, "r3", 2, 10 )
+				buffer.record( "r3", 10, true )
+				recordMany( buffer, "r4", 2, 200 )
+				var summary = buffer.summarize( buffer.take() )
+				expect( summary.count ).toBe( 14 )
+				expect( summary.byRoute.len() ).toBe( 3 )
+				expect( summary.byRoute[ 1 ].route ).toBe( "r1" )
+				expect( summary.byRoute[ 2 ].route ).toBe( "r2" )
+				expect( summary.byRoute[ 3 ] ).toBe( { route: "<other>", count: 5, errorCount: 1, p95Ms: 200 } )
+			} )
+
+			it( "caps tracked routes in memory", () => {
+				var buffer = make( 2 )
+				for ( var i = 1; i <= 100; i++ ) {
+					buffer.record( "GET /item/#i#", 10 )
+				}
+				var summary = buffer.summarize( buffer.take() )
+				expect( summary.count ).toBe( 100 )
+				expect( summary.byRoute.len() ).toBe( 3 )
+				expect( summary.byRoute[ 3 ].route ).toBe( "<other>" )
+				expect( summary.byRoute[ 3 ].count ).toBe( 98 )
+			} )
+
+			it( "resets after take", () => {
+				var buffer = make()
+				buffer.record( "GET /a", 5 )
+				buffer.take()
+				expect( isNull( buffer.take() ) ).toBeTrue()
+			} )
+
+			it( "merge adds a taken state back", () => {
+				var buffer = make()
+				recordMany( buffer, "GET /a", 2, 10 )
+				var raw = buffer.take()
+				recordMany( buffer, "GET /a", 2, 10 )
+				buffer.record( "GET /b", 10, true )
+				buffer.merge( raw )
+				var summary = buffer.summarize( buffer.take() )
+				expect( summary.count ).toBe( 5 )
+				expect( summary.errorCount ).toBe( 1 )
+				expect( summary.byRoute[ 1 ] ).toBe( { route: "GET /a", count: 4, errorCount: 0, p95Ms: 10 } )
+			} )
+
+			it( "survives 8 threads recording 1000 each", () => {
+				var buffer = make()
+				var futures = []
+				for ( var t = 1; t <= 8; t++ ) {
+					futures.append( runAsync( () => {
+						for ( var i = 1; i <= 1000; i++ ) {
+							buffer.record( "GET /r#i % 5#", i % 50 )
+						}
+						return true
+					} ) )
+				}
+				futures.each( ( future ) => future.get() )
+				expect( buffer.summarize( buffer.take() ).count ).toBe( 8000 )
+			} )
+
+			it( "never throws on a negative or non-numeric duration, or an empty route", () => {
+				var buffer = make()
+				buffer.record( "GET /a", -5 )
+				buffer.record( "GET /a", "abc" )
+				buffer.record( "", 5 )
+				var summary = buffer.summarize( buffer.take() )
+				expect( summary.count ).toBe( 3 )
+				expect( summary.p50Ms ).toBe( 1 )
+			} )
+
+		} )
+
+	}
+
+}

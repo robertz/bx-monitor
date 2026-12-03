@@ -1,0 +1,166 @@
+/**
+ * Errors waiting for the next heartbeat. Bounded: when full the oldest is
+ * dropped and counted. Entries are redacted as they come in, so nothing
+ * unredacted is ever held.
+ */
+class {
+
+	static {
+		INTERNAL_PREFIXES = [ "ortus.boxlang.", "java.", "javax.", "jdk.", "sun.", "com.sun." ]
+		FINGERPRINT_FRAMES = 5
+	}
+
+	function init( required struct settings, required any redactor ) {
+		variables.redactor = arguments.redactor
+		variables.maxErrors = max( 1, val( arguments.settings.maxBufferedErrors ?: 500 ) )
+		variables.maxFrames = max( 1, val( arguments.settings.maxStackFrames ?: 40 ) )
+		variables.queue = createObject( "java", "java.util.concurrent.ConcurrentLinkedDeque" ).init()
+		variables.dropped = createObject( "java", "java.util.concurrent.atomic.AtomicLong" ).init()
+		return this
+	}
+
+	void function capture( any exception, struct context = {} ) {
+		try {
+			var raw = describe( arguments.exception ?: javacast( "null", "" ) )
+			var stack = firstLines( raw.stackTrace, variables.maxFrames )
+			var safe = variables.redactor.redactError( {
+				message    : raw.message,
+				detail     : raw.detail,
+				stackTrace : stack,
+				context    : arguments.context
+			} )
+			variables.queue.addLast( {
+				occurredAt  : createObject( "java", "java.time.Instant" ).now().truncatedTo( createObject( "java", "java.time.temporal.ChronoUnit" ).SECONDS ).toString(),
+				fingerprint : fingerprint( raw.type, variables.redactor.redactString( stack ) ),
+				type        : raw.type,
+				message     : safe.message,
+				detail      : safe.detail,
+				stackTrace  : safe.stackTrace,
+				context     : safe.context
+			} )
+			enforceBound()
+		} catch ( any e ) {
+			variables.dropped.incrementAndGet()
+		}
+	}
+
+	/** { errors: [ oldest first ], dropped } and the buffer is empty afterwards */
+	struct function drain() {
+		var errors = []
+		var entry = variables.queue.pollFirst()
+		while ( !isNull( entry ) ) {
+			errors.append( entry )
+			entry = variables.queue.pollFirst()
+		}
+		return { errors: errors, dropped: variables.dropped.getAndSet( 0 ) }
+	}
+
+	/** Puts back what a failed send drained, ahead of anything captured since. */
+	void function restore( required array errors, numeric dropped = 0 ) {
+		for ( var i = arguments.errors.len(); i >= 1; i-- ) {
+			variables.queue.addFirst( arguments.errors[ i ] )
+		}
+		variables.dropped.addAndGet( javacast( "long", arguments.dropped ) )
+		enforceBound()
+	}
+
+	numeric function size() {
+		return variables.queue.size()
+	}
+
+	/**
+	 * SHA-1 of the type and the first 5 application frames. Runtime frames are
+	 * skipped because every throw() shares them; when a stack has no
+	 * application frames they are used without their line numbers.
+	 */
+	string function fingerprint( required string type, required string stackTrace ) {
+		var appFrames = []
+		var internalFrames = []
+		var otherLines = []
+		for ( var line in listToArray( arguments.stackTrace, char( 10 ) & char( 13 ) ) ) {
+			var text = trim( line )
+			if ( left( text, 3 ) != "at " ) {
+				if ( len( text ) ) {
+					otherLines.append( text )
+				}
+				continue
+			}
+			var frame = mid( text, 4, len( text ) )
+			if ( isInternal( frame ) ) {
+				internalFrames.append( reReplace( frame, ":\d+\)", ")", "all" ) )
+			} else {
+				appFrames.append( frame )
+			}
+		}
+		var chosen = appFrames.len() ? appFrames : internalFrames
+		if ( !chosen.len() && !arguments.stackTrace.find( char( 9 ) & "at " ) && otherLines.len() > 1 ) {
+			chosen = otherLines.slice( 2 )
+		}
+		if ( chosen.len() > static.FINGERPRINT_FRAMES ) {
+			chosen = chosen.slice( 1, static.FINGERPRINT_FRAMES )
+		}
+		return lCase( hash( arguments.type & char( 10 ) & chosen.toList( char( 10 ) ), "SHA-1" ) )
+	}
+
+	private void function enforceBound() {
+		while ( variables.queue.size() > variables.maxErrors ) {
+			if ( !isNull( variables.queue.pollFirst() ) ) {
+				variables.dropped.incrementAndGet()
+			}
+		}
+	}
+
+	private boolean function isInternal( required string frame ) {
+		for ( var prefix in static.INTERNAL_PREFIXES ) {
+			if ( left( arguments.frame, len( prefix ) ) == prefix ) {
+				return true
+			}
+		}
+		return false
+	}
+
+	private string function firstLines( required string text, required numeric count ) {
+		var lines = listToArray( arguments.text, char( 10 ) )
+		if ( lines.len() <= arguments.count ) {
+			return arguments.text
+		}
+		return lines.slice( 1, arguments.count ).toList( char( 10 ) )
+	}
+
+	private struct function describe( any exception ) {
+		var out = { type: "unknown", message: "", detail: "", stackTrace: "" }
+		if ( isNull( arguments.exception ) ) {
+			return out
+		}
+		if ( isSimpleValue( arguments.exception ) ) {
+			out.message = toString( arguments.exception )
+			return out
+		}
+		out.message = readText( arguments.exception, "message" )
+		out.detail = readText( arguments.exception, "detail" )
+		out.stackTrace = readText( arguments.exception, "stackTrace" )
+		var type = readText( arguments.exception, "type" )
+		if ( !len( type ) ) {
+			try {
+				if ( isInstanceOf( arguments.exception, "java.lang.Throwable" ) ) {
+					type = arguments.exception.getClass().getName()
+				}
+			} catch ( any e ) {
+			}
+		}
+		if ( len( type ) ) {
+			out.type = type
+		}
+		return out
+	}
+
+	private string function readText( required any source, required string key ) {
+		try {
+			var value = arguments.source[ arguments.key ]
+			return isNull( value ) || !isSimpleValue( value ) ? "" : toString( value )
+		} catch ( any e ) {
+			return ""
+		}
+	}
+
+}
