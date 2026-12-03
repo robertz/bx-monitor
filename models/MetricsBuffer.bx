@@ -1,0 +1,172 @@
+/**
+ * Request timings for the current interval, as one fixed-size histogram per
+ * route. Nothing is kept per request, so memory doesn't grow with traffic, and
+ * the histograms of intervals that couldn't be sent add up. The price is that
+ * percentiles are a bucket's upper bound, not an exact value.
+ */
+class {
+
+	static {
+		BOUNDS       = [ 1, 2, 3, 5, 8, 10, 15, 20, 30, 50, 75, 100, 150, 200, 300, 500, 750, 1000, 1500, 2000, 3000, 5000, 7500, 10000, 15000, 30000, 60000 ]
+		OTHER        = "<other>"
+		UNKNOWN      = "<unknown>"
+		TRACK_FACTOR = 10
+	}
+
+	function init( required struct settings ) {
+		variables.maxRoutes = max( 1, val( arguments.settings.maxRoutesPerHeartbeat ?: 50 ) )
+		variables.maxTracked = variables.maxRoutes * static.TRACK_FACTOR
+		variables.bucketCount = static.BOUNDS.len() + 1
+		variables.countIndex = variables.bucketCount
+		variables.errorIndex = variables.bucketCount + 1
+		variables.current = createObject( "java", "java.util.concurrent.atomic.AtomicReference" ).init( newState() )
+		return this
+	}
+
+	void function record( required string route, required any durationMs, boolean isError = false ) {
+		try {
+			var cell = cellFor( variables.current.get(), len( arguments.route ) ? arguments.route : static.UNKNOWN )
+			cell.incrementAndGet( javacast( "int", bucketFor( val( arguments.durationMs ) ) ) )
+			cell.incrementAndGet( javacast( "int", variables.countIndex ) )
+			if ( arguments.isError ) {
+				cell.incrementAndGet( javacast( "int", variables.errorIndex ) )
+			}
+		} catch ( any e ) {
+		}
+	}
+
+	/** The interval so far, or null when no request was recorded. A new interval starts. */
+	any function take() {
+		var taken = variables.current.getAndSet( newState() )
+		if ( taken.isEmpty() ) {
+			return
+		}
+		return taken
+	}
+
+	void function merge( required any raw ) {
+		var state = variables.current.get()
+		for ( var route in arguments.raw.keySet().toArray() ) {
+			var from = arguments.raw.get( route )
+			var into = cellFor( state, route )
+			for ( var i = 0; i < from.length(); i++ ) {
+				into.addAndGet( javacast( "int", i ), from.get( javacast( "int", i ) ) )
+			}
+		}
+	}
+
+	/** { count, errorCount, p50Ms, p95Ms, byRoute: [ { route, count, errorCount, p95Ms } ] } */
+	struct function summarize( required any raw ) {
+		var total = emptyBuckets()
+		var overflow = { count: 0, errorCount: 0, buckets: emptyBuckets() }
+		var routes = []
+		for ( var route in arguments.raw.keySet().toArray() ) {
+			var entry = readCell( route, arguments.raw.get( route ) )
+			addBuckets( total, entry.buckets )
+			if ( route == static.OTHER ) {
+				fold( overflow, entry )
+			} else {
+				routes.append( entry )
+			}
+		}
+		routes.sort( ( a, b ) => {
+			if ( a.count != b.count ) {
+				return b.count > a.count ? 1 : -1
+			}
+			return compare( a.route, b.route )
+		} )
+		var byRoute = []
+		var count = overflow.count
+		var errorCount = overflow.errorCount
+		routes.each( ( entry, index ) => {
+			count += entry.count
+			errorCount += entry.errorCount
+			if ( index <= variables.maxRoutes ) {
+				byRoute.append( { route: entry.route, count: entry.count, errorCount: entry.errorCount, p95Ms: percentile( entry.buckets, entry.count, 0.95 ) } )
+			} else {
+				fold( overflow, entry )
+			}
+		} )
+		if ( overflow.count > 0 ) {
+			byRoute.append( { route: static.OTHER, count: overflow.count, errorCount: overflow.errorCount, p95Ms: percentile( overflow.buckets, overflow.count, 0.95 ) } )
+		}
+		return {
+			count      : count,
+			errorCount : errorCount,
+			p50Ms      : percentile( total, count, 0.5 ),
+			p95Ms      : percentile( total, count, 0.95 ),
+			byRoute    : byRoute
+		}
+	}
+
+	private any function newState() {
+		return createObject( "java", "java.util.concurrent.ConcurrentHashMap" ).init()
+	}
+
+	private any function cellFor( required any state, required string route ) {
+		var cell = arguments.state.get( arguments.route )
+		if ( !isNull( cell ) ) {
+			return cell
+		}
+		var key = arguments.state.size() >= variables.maxTracked ? static.OTHER : arguments.route
+		var fresh = createObject( "java", "java.util.concurrent.atomic.AtomicLongArray" ).init( javacast( "int", variables.bucketCount + 2 ) )
+		var existing = arguments.state.putIfAbsent( key, fresh )
+		return isNull( existing ) ? fresh : existing
+	}
+
+	private numeric function bucketFor( required numeric ms ) {
+		for ( var i = 1; i <= static.BOUNDS.len(); i++ ) {
+			if ( arguments.ms <= static.BOUNDS[ i ] ) {
+				return i - 1
+			}
+		}
+		return static.BOUNDS.len()
+	}
+
+	private array function emptyBuckets() {
+		var buckets = []
+		buckets.set( 1, variables.bucketCount, 0 )
+		return buckets
+	}
+
+	private struct function readCell( required string route, required any cell ) {
+		var buckets = []
+		for ( var i = 0; i < variables.bucketCount; i++ ) {
+			buckets.append( int( arguments.cell.get( javacast( "int", i ) ) ) )
+		}
+		return {
+			route      : arguments.route,
+			count      : int( arguments.cell.get( javacast( "int", variables.countIndex ) ) ),
+			errorCount : int( arguments.cell.get( javacast( "int", variables.errorIndex ) ) ),
+			buckets    : buckets
+		}
+	}
+
+	private void function addBuckets( required array into, required array from ) {
+		for ( var i = 1; i <= arguments.from.len(); i++ ) {
+			arguments.into[ i ] += arguments.from[ i ]
+		}
+	}
+
+	private void function fold( required struct into, required struct entry ) {
+		arguments.into.count += arguments.entry.count
+		arguments.into.errorCount += arguments.entry.errorCount
+		addBuckets( arguments.into.buckets, arguments.entry.buckets )
+	}
+
+	private numeric function percentile( required array buckets, required numeric count, required numeric fraction ) {
+		if ( arguments.count <= 0 ) {
+			return 0
+		}
+		var rank = ceiling( arguments.fraction * arguments.count )
+		var seen = 0
+		for ( var i = 1; i <= arguments.buckets.len(); i++ ) {
+			seen += arguments.buckets[ i ]
+			if ( seen >= rank ) {
+				return static.BOUNDS[ min( i, static.BOUNDS.len() ) ]
+			}
+		}
+		return static.BOUNDS.last()
+	}
+
+}
