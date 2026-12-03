@@ -1,0 +1,18 @@
+/** A collector that takes the connection and never answers: the worst case for anything waiting on it. */
+class {
+
+	function init() {
+		variables.socket = createObject( "java", "java.net.ServerSocket" )
+			.init( 0, 50, createObject( "java", "java.net.InetAddress" ).getByName( "127.0.0.1" ) )
+		return this
+	}
+
+	string function baseUrl() {
+		return "http://127.0.0.1:#variables.socket.getLocalPort()#"
+	}
+
+	void function stop() {
+		variables.socket.close()
+	}
+
+}

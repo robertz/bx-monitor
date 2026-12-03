@@ -1,0 +1,127 @@
+/**
+ * "Never hurt the host": with the collector a black hole (it accepts the
+ * connection and never answers), nothing the host app calls may wait on it.
+ * The limits are loose so a busy machine doesn't fail them; the measured
+ * figures are printed.
+ */
+class extends="testbox.system.BaseSpec" {
+
+	function make( required string collectorUrl, struct overrides = {} ) {
+		var settings = duplicate( getModuleInfo( "bxMonitor" ).settings )
+		settings.collectorUrl = arguments.collectorUrl
+		settings.timeoutMs = 300
+		settings.agentIdFile = variables.folder & "/agent-id"
+		settings.append( arguments.overrides, true )
+		var agent = new bxModules.bxMonitor.models.Agent( settings, new tests.helpers.FakeLog() )
+		variables.agents.append( agent )
+		return agent
+	}
+
+	numeric function timeRequests( required any agent, required numeric times ) {
+		var started = getTickCount()
+		for ( var i = 1; i <= arguments.times; i++ ) {
+			arguments.agent.requestStarted()
+			arguments.agent.requestEnded( "GET /route/#i % 20#" )
+		}
+		return getTickCount() - started
+	}
+
+	function run() {
+
+		describe( "Never hurt the host", () => {
+
+			beforeEach( () => {
+				variables.hole = new tests.helpers.BlackHole()
+				variables.folder = getTempDirectory() & "bx-monitor-spec-" & createUUID()
+				directoryCreate( variables.folder )
+				variables.agents = []
+			} )
+
+			afterEach( () => {
+				variables.agents.each( ( agent ) => agent.shutdown() )
+				variables.hole.stop()
+				directoryDelete( variables.folder, true )
+			} )
+
+			it( "start() returns in under 200 ms with the collector a black hole", () => {
+				var agent = make( hole.baseUrl() )
+				var started = getTickCount()
+				agent.start()
+				var took = getTickCount() - started
+				println( "[never-hurt] start() with a black-hole collector: #took# ms" )
+				expect( took ).toBeLT( 200 )
+			} )
+
+			it( "10,000 timed requests take under 1 s while the reporter is stuck on the black hole", () => {
+				var inert = make( "" )
+				var active = make( hole.baseUrl() )
+				active.start()
+				sleep( 100 )
+				timeRequests( active, 2000 )
+				timeRequests( inert, 2000 )
+				var inertMs = timeRequests( inert, 10000 )
+				var activeMs = timeRequests( active, 10000 )
+				println( "[never-hurt] 10,000 requestStarted/requestEnded pairs: #activeMs# ms active with a black-hole collector (#numberFormat( activeMs / 10, '0.00' )# microseconds each), #inertMs# ms when disabled" )
+				expect( activeMs ).toBeLT( 1000 )
+			} )
+
+			it( "captureError takes under 5 ms each while the reporter is stuck on the black hole", () => {
+				var agent = make( hole.baseUrl() )
+				agent.start()
+				sleep( 100 )
+				var caught = ""
+				try {
+					throw( type = "Spec.Failure", message = "boom password=hunter2", detail = "GET /a?token=abc" )
+				} catch ( any e ) {
+					caught = e
+				}
+				var started = getTickCount()
+				for ( var i = 1; i <= 1000; i++ ) {
+					agent.captureError( caught, { route: "GET /a", attempt: i } )
+				}
+				var took = getTickCount() - started
+				println( "[never-hurt] 1,000 captureError calls: #took# ms (#numberFormat( took / 1000, '0.000' )# ms each)" )
+				expect( took ).toBeLT( 5000 )
+			} )
+
+			it( "cycles against the black hole give up at the timeout and never throw", () => {
+				var agent = make( hole.baseUrl() )
+				var delays = []
+				for ( var i = 1; i <= 3; i++ ) {
+					var started = getTickCount()
+					delays.append( agent.reporter().cycle() )
+					expect( getTickCount() - started ).toBeLT( 1500 )
+				}
+				expect( delays ).toBe( [ 5000, 10000, 20000 ] )
+			} )
+
+			it( "keeps memory bounded while the collector is unreachable", () => {
+				var agent = make( hole.baseUrl(), { maxBufferedErrors: 50, maxRoutesPerHeartbeat: 5 } )
+				for ( var i = 1; i <= 2000; i++ ) {
+					agent.captureError( { type: "t", message: "m#i#" } )
+					agent.requestStarted()
+					agent.requestEnded( "GET /item/#i#" )
+				}
+				agent.reporter().cycle()
+				agent.reporter().cycle()
+				var held = agent.buffered()
+				expect( held.errors ).toBe( 50 )
+				expect( held.routes ).toBeLTE( 51 )
+			} )
+
+			it( "shutdown returns within 3 s with the collector a black hole", () => {
+				var agent = make( hole.baseUrl() )
+				agent.start()
+				sleep( 100 )
+				var started = getTickCount()
+				agent.shutdown()
+				var took = getTickCount() - started
+				println( "[never-hurt] shutdown() with a black-hole collector: #took# ms" )
+				expect( took ).toBeLT( 3000 )
+			} )
+
+		} )
+
+	}
+
+}

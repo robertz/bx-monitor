@@ -29,6 +29,7 @@ class {
 			}
 		}
 		variables.active = !len( variables.reason )
+		variables.clock = createObject( "java", "java.lang.System" )
 		if ( variables.active ) {
 			variables.metrics = new MetricsBuffer( arguments.settings )
 			variables.errors = new ErrorBuffer( arguments.settings, new Redactor( arguments.settings ) )
@@ -61,6 +62,14 @@ class {
 		}
 		var current = variables.sender.state()
 		return { active: true, running: current.running, registered: current.registered }
+	}
+
+	/** What is held in memory right now: { errors, routes } */
+	struct function buffered() {
+		if ( !variables.active ) {
+			return { errors: 0, routes: 0 }
+		}
+		return { errors: variables.errors.size(), routes: variables.metrics.routeCount() }
 	}
 
 	/** The Reporter, for specs. Null when inactive. */
@@ -116,7 +125,7 @@ class {
 		}
 		try {
 			if ( !request.keyExists( static.STARTED_KEY ) ) {
-				request[ static.STARTED_KEY ] = createObject( "java", "java.lang.System" ).nanoTime()
+				request[ static.STARTED_KEY ] = variables.clock.nanoTime()
 			}
 		} catch ( any e ) {
 		}
@@ -147,7 +156,7 @@ class {
 			request.delete( static.ERROR_KEY )
 			variables.metrics.record(
 				arguments.route,
-				( createObject( "java", "java.lang.System" ).nanoTime() - startedAt ) / 1000000,
+				( variables.clock.nanoTime() - startedAt ) / 1000000,
 				failed
 			)
 		} catch ( any e ) {

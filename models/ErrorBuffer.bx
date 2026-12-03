@@ -1,7 +1,6 @@
 /**
  * Errors waiting for the next heartbeat. Bounded: when full the oldest is
- * dropped and counted. Entries are redacted as they come in, so nothing
- * unredacted is ever held.
+ * dropped and counted. Nothing leaves drain() unredacted.
  */
 class {
 
@@ -16,27 +15,25 @@ class {
 		variables.maxFrames = max( 1, val( arguments.settings.maxStackFrames ?: 40 ) )
 		variables.queue = createObject( "java", "java.util.concurrent.ConcurrentLinkedDeque" ).init()
 		variables.dropped = createObject( "java", "java.util.concurrent.atomic.AtomicLong" ).init()
+		variables.lineNumber = createObject( "java", "java.util.regex.Pattern" ).compile( ":\d+\)" )
 		return this
 	}
 
+	/**
+	 * Called on the host app's thread, so it only copies: the strings are
+	 * redacted and fingerprinted in drain(), on the reporter's thread.
+	 */
 	void function capture( any exception, struct context = {} ) {
 		try {
 			var raw = describe( arguments.exception ?: javacast( "null", "" ) )
-			var stack = firstLines( raw.stackTrace, variables.maxFrames )
-			var safe = variables.redactor.redactError( {
+			variables.queue.addLast( {
+				pending    : true,
+				occurredAt : createObject( "java", "java.time.Instant" ).now().truncatedTo( createObject( "java", "java.time.temporal.ChronoUnit" ).SECONDS ).toString(),
+				type       : raw.type,
 				message    : raw.message,
 				detail     : raw.detail,
-				stackTrace : stack,
-				context    : arguments.context
-			} )
-			variables.queue.addLast( {
-				occurredAt  : createObject( "java", "java.time.Instant" ).now().truncatedTo( createObject( "java", "java.time.temporal.ChronoUnit" ).SECONDS ).toString(),
-				fingerprint : fingerprint( raw.type, variables.redactor.redactString( stack ) ),
-				type        : raw.type,
-				message     : safe.message,
-				detail      : safe.detail,
-				stackTrace  : safe.stackTrace,
-				context     : safe.context
+				stackTrace : firstLines( raw.stackTrace, variables.maxFrames ),
+				context    : variables.redactor.redactError( { context: arguments.context } ).context
 			} )
 			enforceBound()
 		} catch ( any e ) {
@@ -47,12 +44,17 @@ class {
 	/** { errors: [ oldest first ], dropped } and the buffer is empty afterwards */
 	struct function drain() {
 		var errors = []
+		var lost = 0
 		var entry = variables.queue.pollFirst()
 		while ( !isNull( entry ) ) {
-			errors.append( entry )
+			try {
+				errors.append( entry.keyExists( "pending" ) ? finish( entry ) : entry )
+			} catch ( any e ) {
+				lost++
+			}
 			entry = variables.queue.pollFirst()
 		}
-		return { errors: errors, dropped: variables.dropped.getAndSet( 0 ) }
+		return { errors: errors, dropped: variables.dropped.getAndSet( 0 ) + lost }
 	}
 
 	/** Puts back what a failed send drained, ahead of anything captured since. */
@@ -86,20 +88,40 @@ class {
 				continue
 			}
 			var frame = mid( text, 4, len( text ) )
-			if ( isInternal( frame ) ) {
-				internalFrames.append( reReplace( frame, ":\d+\)", ")", "all" ) )
-			} else {
+			if ( !isInternal( frame ) ) {
 				appFrames.append( frame )
+				if ( appFrames.len() == static.FINGERPRINT_FRAMES ) {
+					break
+				}
+			} else if ( internalFrames.len() < static.FINGERPRINT_FRAMES ) {
+				internalFrames.append( frame )
 			}
 		}
-		var chosen = appFrames.len() ? appFrames : internalFrames
-		if ( !chosen.len() && !arguments.stackTrace.find( char( 9 ) & "at " ) && otherLines.len() > 1 ) {
-			chosen = otherLines.slice( 2 )
+		var chosen = appFrames
+		if ( !chosen.len() ) {
+			chosen = internalFrames.map( ( frame ) => variables.lineNumber.matcher( frame ).replaceAll( ")" ) )
 		}
-		if ( chosen.len() > static.FINGERPRINT_FRAMES ) {
-			chosen = chosen.slice( 1, static.FINGERPRINT_FRAMES )
+		if ( !chosen.len() && otherLines.len() > 1 ) {
+			chosen = otherLines.slice( 2, min( otherLines.len() - 1, static.FINGERPRINT_FRAMES ) )
 		}
 		return lCase( hash( arguments.type & char( 10 ) & chosen.toList( char( 10 ) ), "SHA-1" ) )
+	}
+
+	private struct function finish( required struct entry ) {
+		var safe = variables.redactor.redactError( {
+			message    : arguments.entry.message,
+			detail     : arguments.entry.detail,
+			stackTrace : arguments.entry.stackTrace
+		} )
+		return {
+			occurredAt  : arguments.entry.occurredAt,
+			fingerprint : fingerprint( arguments.entry.type, arguments.entry.stackTrace ),
+			type        : arguments.entry.type,
+			message     : safe.message,
+			detail      : safe.detail,
+			stackTrace  : safe.stackTrace,
+			context     : arguments.entry.context
+		}
 	}
 
 	private void function enforceBound() {

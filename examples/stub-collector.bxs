@@ -21,7 +21,7 @@ httpServer.createContext( "/", ( exchange ) => {
 		var sent = createObject( "java", "java.lang.String" ).init( exchange.getRequestBody().readAllBytes(), "UTF-8" )
 		println( "" )
 		println( "#dateTimeFormat( now(), 'HH:nn:ss' )# #exchange.getRequestMethod()# #path#" )
-		println( isJSON( sent ) ? jsonSerialize( jsonDeserialize( sent ), true ) : sent )
+		println( isJSON( sent ) ? jsonPrettify( sent ) : sent )
 		if ( path == "/api/v1/register" ) {
 			var body = '{"serverId":"stub","heartbeatIntervalSec":#intervalSec#}'.getBytes( "UTF-8" )
 			exchange.getResponseHeaders().set( "Content-Type", "application/json" )

@@ -44,6 +44,10 @@ class {
 		return taken
 	}
 
+	numeric function routeCount() {
+		return variables.current.get().size()
+	}
+
 	void function merge( required any raw ) {
 		var state = variables.current.get()
 		for ( var route in arguments.raw.keySet().toArray() ) {
