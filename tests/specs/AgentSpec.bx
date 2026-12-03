@@ -1,0 +1,196 @@
+class extends="testbox.system.BaseSpec" {
+
+	function make( struct overrides = {} ) {
+		var settings = duplicate( getModuleInfo( "bxMonitor" ).settings )
+		settings.collectorUrl = variables.stub.baseUrl()
+		settings.apiKey = "k"
+		settings.serverName = "spec-server"
+		settings.timeoutMs = 1000
+		settings.agentIdFile = variables.folder & "/agent-id"
+		settings.append( arguments.overrides, true )
+		var agent = new bxModules.bxMonitor.models.Agent( settings, new tests.helpers.FakeLog() )
+		variables.agents.append( agent )
+		return agent
+	}
+
+	function lastHeartbeat() {
+		return variables.stub.received( "/api/v1/heartbeat" ).last().body
+	}
+
+	function run() {
+
+		describe( "Agent", () => {
+
+			beforeEach( () => {
+				variables.stub = new tests.helpers.StubCollector()
+				variables.folder = getTempDirectory() & "bx-monitor-spec-" & createUUID()
+				directoryCreate( variables.folder )
+				variables.agents = []
+			} )
+
+			afterEach( () => {
+				variables.agents.each( ( agent ) => agent.shutdown() )
+				variables.stub.stop()
+				directoryDelete( variables.folder, true )
+			} )
+
+			describe( "when inactive", () => {
+
+				it( "is inactive without a collectorUrl", () => {
+					expect( make( { collectorUrl: "" } ).isActive() ).toBeFalse()
+					expect( make( { collectorUrl: "   " } ).isActive() ).toBeFalse()
+				} )
+
+				it( "is inactive when collectorUrl is an environment placeholder BoxLang left unresolved", () => {
+					var agent = make( { collectorUrl: "${env.BX_MONITOR_URL:}" } )
+					expect( agent.isActive() ).toBeFalse()
+					expect( agent.inactiveReason() ).toInclude( "collectorUrl" )
+				} )
+
+				it( "is inactive when collectorUrl is not an http(s) URL", () => {
+					expect( make( { collectorUrl: "monitor.example.com" } ).isActive() ).toBeFalse()
+					expect( make( { collectorUrl: "ftp://monitor.example.com" } ).isActive() ).toBeFalse()
+					expect( make( { collectorUrl: "HTTPS://monitor.example.com" } ).isActive() ).toBeTrue()
+				} )
+
+				it( "is inactive when enabled is false", () => {
+					expect( make( { enabled: false } ).isActive() ).toBeFalse()
+				} )
+
+				it( "says why", () => {
+					expect( make( { collectorUrl: "" } ).inactiveReason() ).toInclude( "collectorUrl" )
+					expect( make( { enabled: false } ).inactiveReason() ).toInclude( "enabled" )
+				} )
+
+				it( "does nothing and never throws", () => {
+					var agent = make( { enabled: false } )
+					agent.start()
+					agent.requestStarted()
+					agent.requestEnded( "GET /a" )
+					agent.markRequestError()
+					agent.captureError( { message: "x" } )
+					agent.registerCheck( "c", () => { return { status: "ok" } } )
+					agent.shutdown()
+					sleep( 300 )
+					expect( agent.state() ).toBe( { active: false, running: false, registered: false } )
+					expect( stub.received() ).toBeEmpty()
+					expect( fileExists( variables.folder & "/agent-id" ) ).toBeFalse()
+				} )
+
+			} )
+
+			describe( "when active", () => {
+
+				it( "is active with a collectorUrl", () => {
+					expect( make().isActive() ).toBeTrue()
+				} )
+
+				it( "times a request between requestStarted and requestEnded", () => {
+					var agent = make()
+					agent.requestStarted()
+					sleep( 25 )
+					agent.requestEnded( "GET /a" )
+					agent.reporter().cycle()
+					agent.reporter().cycle()
+					var requests = lastHeartbeat().requests
+					expect( requests.count ).toBe( 1 )
+					expect( requests.errorCount ).toBe( 0 )
+					expect( requests.byRoute[ 1 ].route ).toBe( "GET /a" )
+					expect( requests.p95Ms ).toBeGTE( 20 )
+				} )
+
+				it( "requestEnded without requestStarted records nothing", () => {
+					var agent = make()
+					agent.requestEnded( "GET /a" )
+					agent.reporter().cycle()
+					agent.reporter().cycle()
+					expect( lastHeartbeat().keyExists( "requests" ) ).toBeFalse()
+				} )
+
+				it( "counts a request once when it is ended twice", () => {
+					var agent = make()
+					agent.requestStarted()
+					agent.requestEnded( "GET /users/:id" )
+					agent.requestEnded( "GET /users/42" )
+					agent.reporter().cycle()
+					agent.reporter().cycle()
+					expect( lastHeartbeat().requests.count ).toBe( 1 )
+					expect( lastHeartbeat().requests.byRoute[ 1 ].route ).toBe( "GET /users/:id" )
+				} )
+
+				it( "a second requestStarted does not restart the clock", () => {
+					var agent = make()
+					agent.requestStarted()
+					sleep( 25 )
+					agent.requestStarted()
+					agent.requestEnded( "GET /a" )
+					agent.reporter().cycle()
+					agent.reporter().cycle()
+					expect( lastHeartbeat().requests.p95Ms ).toBeGTE( 20 )
+				} )
+
+				it( "markRequestError makes the request count as an error", () => {
+					var agent = make()
+					agent.requestStarted()
+					agent.markRequestError()
+					agent.requestEnded( "GET /a" )
+					agent.requestStarted()
+					agent.requestEnded( "GET /a" )
+					agent.reporter().cycle()
+					agent.reporter().cycle()
+					expect( lastHeartbeat().requests.count ).toBe( 2 )
+					expect( lastHeartbeat().requests.errorCount ).toBe( 1 )
+				} )
+
+				it( "captureError sends the error with the next heartbeat", () => {
+					var agent = make()
+					agent.captureError( { type: "database", message: "down password=p" }, { route: "GET /a" } )
+					agent.reporter().cycle()
+					agent.reporter().cycle()
+					expect( lastHeartbeat().errors[ 1 ].message ).toBe( "down password=[redacted]" )
+					expect( lastHeartbeat().errors[ 1 ].context.route ).toBe( "GET /a" )
+				} )
+
+				it( "captureError respects captureErrors: false", () => {
+					var agent = make( { captureErrors: false } )
+					agent.captureError( { message: "x" } )
+					agent.reporter().cycle()
+					agent.reporter().cycle()
+					expect( lastHeartbeat().errors ).toBeEmpty()
+				} )
+
+				it( "registerCheck adds a check to the heartbeat", () => {
+					var agent = make()
+					agent.registerCheck( "queue", () => { return { status: "degraded", detail: "slow" } } )
+					agent.reporter().cycle()
+					agent.reporter().cycle()
+					expect( lastHeartbeat().status ).toBe( "degraded" )
+					expect( lastHeartbeat().checks[ 1 ].name ).toBe( "queue" )
+				} )
+
+				it( "start runs the loop and shutdown stops it and deregisters", () => {
+					var agent = make()
+					agent.start()
+					var waited = 0
+					while ( !agent.state().registered && waited < 3000 ) {
+						sleep( 50 )
+						waited += 50
+					}
+					expect( agent.state() ).toBe( { active: true, running: true, registered: true } )
+					agent.shutdown()
+					expect( agent.state().running ).toBeFalse()
+					expect( stub.received( "/api/v1/deregister" ).len() ).toBe( 1 )
+				} )
+
+				it( "shutdown before registering sends nothing", () => {
+					make().shutdown()
+					expect( stub.received() ).toBeEmpty()
+				} )
+
+			} )
+
+		} )
+
+	}
+
+}

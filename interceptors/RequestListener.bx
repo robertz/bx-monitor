@@ -1,0 +1,77 @@
+/**
+ * Times web requests. Listens to the runtime's own request events and, when
+ * BoxExpress announces them, to its onExpressRequestStart / onExpressRequestEnd,
+ * whose route pattern (GET /users/:id) is the better name for the request.
+ * Whichever end event comes first records the request; the other is ignored.
+ */
+class {
+
+	function configure() {
+	}
+
+	function onRequestStart( data ) {
+		try {
+			if ( server.keyExists( "bxMonitorAgent" ) && server.bxMonitorAgent.isActive() && isWebRequest() ) {
+				server.bxMonitorAgent.requestStarted()
+			}
+		} catch ( any e ) {
+		}
+	}
+
+	function onRequestEnd( data ) {
+		try {
+			if ( server.keyExists( "bxMonitorAgent" ) && server.bxMonitorAgent.isActive() ) {
+				server.bxMonitorAgent.requestEnded( scriptRoute() )
+			}
+		} catch ( any e ) {
+		}
+	}
+
+	function onExpressRequestStart( data ) {
+		try {
+			if ( server.keyExists( "bxMonitorAgent" ) ) {
+				server.bxMonitorAgent.requestStarted()
+			}
+		} catch ( any e ) {
+		}
+	}
+
+	function onExpressRequestEnd( data ) {
+		try {
+			if ( server.keyExists( "bxMonitorAgent" ) && server.bxMonitorAgent.isActive() ) {
+				var status = val( arguments.data.statusCode ?: arguments.data.status ?: 0 )
+				server.bxMonitorAgent.requestEnded( expressRoute( arguments.data ), status >= 500 )
+			}
+		} catch ( any e ) {
+		}
+	}
+
+	private boolean function isWebRequest() {
+		try {
+			return len( cgi.request_method ) > 0
+		} catch ( any e ) {
+			return false
+		}
+	}
+
+	private string function scriptRoute() {
+		try {
+			return uCase( cgi.request_method ) & " " & cgi.script_name & cgi.path_info
+		} catch ( any e ) {
+			return ""
+		}
+	}
+
+	private string function expressRoute( required any data ) {
+		try {
+			var pattern = arguments.data.route ?: arguments.data.pattern ?: ""
+			if ( isSimpleValue( pattern ) && len( pattern ) ) {
+				var method = arguments.data.method ?: cgi.request_method
+				return find( " ", pattern ) ? pattern : uCase( method ) & " " & pattern
+			}
+		} catch ( any e ) {
+		}
+		return scriptRoute()
+	}
+
+}

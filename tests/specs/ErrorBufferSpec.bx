@@ -113,6 +113,16 @@ class extends="testbox.system.BaseSpec" {
 						.notToBe( buffer.fingerprint( "application", header & internal & other ) )
 				} )
 
+				it( "ignores line numbers in web server and module-qualified JDK frames", () => {
+					var buffer = make()
+					var below = "	at io.undertow.server.Connectors.executeRootHandler(Connectors.java:368)" & nl
+						& "	at org.jboss.threads.ContextHandler$1.runWith(ContextHandler.java:18)" & nl
+						& "	at org.xnio.XnioWorker$WorkerThreadFactory$1$1.run(XnioWorker.java:1282)" & nl
+						& "	at java.base/java.lang.Thread.run(Thread.java:1583)" & nl
+					expect( buffer.fingerprint( "t", header & app & below ) )
+						.toBe( buffer.fingerprint( "t", header & app & reReplace( below, ":\d+\)", ":7)", "all" ) ) )
+				} )
+
 				it( "only looks at the first 5 app frames", () => {
 					var buffer = make()
 					var five = ""

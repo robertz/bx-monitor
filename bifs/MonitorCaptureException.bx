@@ -1,0 +1,19 @@
+/**
+ * Reports an exception you caught yourself with the next heartbeat. It is
+ * redacted like any other error. Does nothing when bx-monitor is disabled.
+ *
+ *   try { syncFeeds() } catch ( any e ) { monitorCaptureException( e, { job: "syncFeeds" } ) }
+ */
+@BoxBIF
+class {
+
+	function invoke( any exception, struct context = {} ) {
+		try {
+			if ( server.keyExists( "bxMonitorAgent" ) ) {
+				server.bxMonitorAgent.captureError( arguments.exception ?: javacast( "null", "" ), arguments.context )
+			}
+		} catch ( any e ) {
+		}
+	}
+
+}

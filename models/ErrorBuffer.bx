@@ -6,7 +6,7 @@
 class {
 
 	static {
-		INTERNAL_PREFIXES = [ "ortus.boxlang.", "java.", "javax.", "jdk.", "sun.", "com.sun." ]
+		INTERNAL_PREFIXES = [ "ortus.boxlang.", "java.", "javax.", "jakarta.", "jdk.", "sun.", "com.sun.", "io.undertow.", "org.jboss.", "org.xnio.", "org.apache.", "runwar." ]
 		FINGERPRINT_FRAMES = 5
 	}
 
@@ -111,8 +111,12 @@ class {
 	}
 
 	private boolean function isInternal( required string frame ) {
+		// JDK frames can carry their module first: java.base/java.lang.Thread.run(...)
+		var slash = find( "/", arguments.frame )
+		var paren = find( "(", arguments.frame )
+		var name = slash > 0 && ( paren == 0 || slash < paren ) ? mid( arguments.frame, slash + 1, len( arguments.frame ) ) : arguments.frame
 		for ( var prefix in static.INTERNAL_PREFIXES ) {
-			if ( left( arguments.frame, len( prefix ) ) == prefix ) {
+			if ( left( name, len( prefix ) ) == prefix ) {
 				return true
 			}
 		}

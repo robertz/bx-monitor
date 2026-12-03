@@ -1,0 +1,21 @@
+/**
+ * Adds a health check that runs before every heartbeat. The function returns
+ * { status: "ok" | "degraded" | "down", detail: "" }; one that throws or
+ * takes longer than checkTimeoutMs is reported as down. Registering a name
+ * again replaces the check. Does nothing when bx-monitor is disabled.
+ *
+ *   monitorRegisterCheck( "queue", () => { return { status: queueDepth() < 100 ? "ok" : "degraded", detail: "" } } )
+ */
+@BoxBIF
+class {
+
+	function invoke( required string name, required function check ) {
+		try {
+			if ( server.keyExists( "bxMonitorAgent" ) ) {
+				server.bxMonitorAgent.registerCheck( arguments.name, arguments.check )
+			}
+		} catch ( any e ) {
+		}
+	}
+
+}

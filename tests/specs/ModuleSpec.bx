@@ -21,6 +21,51 @@ class extends="testbox.system.BaseSpec" {
 				expect( settings.diskDownPct ).toBe( 3 )
 			} )
 
+			it( "is inert in the test home, which sets no collectorUrl", () => {
+				expect( server.keyExists( "bxMonitorAgent" ) ).toBeTrue()
+				expect( server.bxMonitorAgent.state() ).toBe( { active: false, running: false, registered: false } )
+			} )
+
+			it( "monitorRegisterCheck() is safe when the module is inert", () => {
+				monitorRegisterCheck( "noop", () => { return { status: "ok", detail: "" } } )
+			} )
+
+			it( "monitorCaptureException() is safe when the module is inert", () => {
+				try {
+					throw( message = "x" )
+				} catch ( any e ) {
+					monitorCaptureException( e, { a: 1 } )
+					monitorCaptureException( e )
+				}
+			} )
+
+			it( "the BIFs reach the running agent", () => {
+				var stub = new tests.helpers.StubCollector()
+				var folder = getTempDirectory() & "bx-monitor-spec-" & createUUID()
+				var inert = server.bxMonitorAgent
+				try {
+					var settings = duplicate( getModuleInfo( "bxMonitor" ).settings )
+					settings.collectorUrl = stub.baseUrl()
+					settings.agentIdFile = folder & "/agent-id"
+					server.bxMonitorAgent = new bxModules.bxMonitor.models.Agent( settings )
+					monitorRegisterCheck( "cache", () => { return { status: "degraded", detail: "cold" } } )
+					monitorCaptureException( { type: "manual", message: "by hand" }, { job: "nightly" } )
+					server.bxMonitorAgent.reporter().cycle()
+					server.bxMonitorAgent.reporter().cycle()
+					var body = stub.received( "/api/v1/heartbeat" )[ 1 ].body
+					expect( body.checks[ 1 ].name ).toBe( "cache" )
+					expect( body.errors[ 1 ].message ).toBe( "by hand" )
+					expect( body.errors[ 1 ].context.job ).toBe( "nightly" )
+				} finally {
+					server.bxMonitorAgent.shutdown()
+					server.bxMonitorAgent = inert
+					stub.stop()
+					if ( directoryExists( folder ) ) {
+						directoryDelete( folder, true )
+					}
+				}
+			} )
+
 		} )
 
 	}

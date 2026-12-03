@@ -1,0 +1,166 @@
+/**
+ * The one object the interceptors and BIFs talk to (server.bxMonitorAgent).
+ * Everything here runs on the host app's threads, so every method only
+ * touches memory, swallows its own failures, and does nothing at all when the
+ * module is disabled or has no collectorUrl.
+ */
+class {
+
+	static {
+		STARTED_KEY = "bxMonitorStartedAt"
+		ERROR_KEY   = "bxMonitorError"
+	}
+
+	function init( required struct settings, any log, string agentVersion = "0.1.0" ) {
+		variables.log = arguments.log ?: javacast( "null", "" )
+		variables.captureErrors = arguments.settings.captureErrors ?: true
+		variables.reason = ""
+		if ( !( arguments.settings.enabled ?: true ) ) {
+			variables.reason = "enabled is false"
+		} else {
+			// no regex BIFs here: this runs while the module loads, before the runtime's regex cache exists
+			var target = lCase( trim( toString( arguments.settings.collectorUrl ?: "" ) ) )
+			if ( !len( target ) ) {
+				variables.reason = "no collectorUrl is set"
+			} else if ( find( "${", target ) ) {
+				variables.reason = "collectorUrl is an unresolved placeholder (#arguments.settings.collectorUrl#); is the environment variable set?"
+			} else if ( left( target, 7 ) != "http://" && left( target, 8 ) != "https://" ) {
+				variables.reason = "collectorUrl is not an http(s) URL"
+			}
+		}
+		variables.active = !len( variables.reason )
+		if ( variables.active ) {
+			variables.metrics = new MetricsBuffer( arguments.settings )
+			variables.errors = new ErrorBuffer( arguments.settings, new Redactor( arguments.settings ) )
+			variables.checks = new Checks( arguments.settings )
+			variables.sender = new Reporter(
+				settings     = arguments.settings,
+				identity     = new AgentIdentity( arguments.settings, arguments.log ?: javacast( "null", "" ) ),
+				metrics      = variables.metrics,
+				errors       = variables.errors,
+				checks       = variables.checks,
+				transport    = new Transport( arguments.settings ),
+				log          = arguments.log ?: javacast( "null", "" ),
+				agentVersion = arguments.agentVersion
+			)
+		}
+		return this
+	}
+
+	boolean function isActive() {
+		return variables.active
+	}
+
+	string function inactiveReason() {
+		return variables.reason
+	}
+
+	struct function state() {
+		if ( !variables.active ) {
+			return { active: false, running: false, registered: false }
+		}
+		var current = variables.sender.state()
+		return { active: true, running: current.running, registered: current.registered }
+	}
+
+	/** The Reporter, for specs. Null when inactive. */
+	any function reporter() {
+		if ( variables.active ) {
+			return variables.sender
+		}
+	}
+
+	void function start() {
+		if ( !variables.active ) {
+			return
+		}
+		try {
+			variables.sender.start()
+		} catch ( any e ) {
+			complain( "could not start the reporter", e )
+		}
+	}
+
+	void function shutdown() {
+		if ( !variables.active ) {
+			return
+		}
+		try {
+			variables.sender.stop()
+			variables.sender.deregister()
+		} catch ( any e ) {
+		}
+		variables.checks.shutdown()
+	}
+
+	void function captureError( any exception, struct context = {} ) {
+		if ( !variables.active || !variables.captureErrors ) {
+			return
+		}
+		variables.errors.capture( arguments.exception ?: javacast( "null", "" ), arguments.context )
+	}
+
+	void function registerCheck( required string name, required function check ) {
+		if ( !variables.active ) {
+			return
+		}
+		try {
+			variables.checks.register( arguments.name, arguments.check )
+		} catch ( any e ) {
+		}
+	}
+
+	void function requestStarted() {
+		if ( !variables.active ) {
+			return
+		}
+		try {
+			if ( !request.keyExists( static.STARTED_KEY ) ) {
+				request[ static.STARTED_KEY ] = createObject( "java", "java.lang.System" ).nanoTime()
+			}
+		} catch ( any e ) {
+		}
+	}
+
+	void function markRequestError() {
+		if ( !variables.active ) {
+			return
+		}
+		try {
+			request[ static.ERROR_KEY ] = true
+		} catch ( any e ) {
+		}
+	}
+
+	/** Records the request once: a second call for the same request does nothing. */
+	void function requestEnded( string route = "", boolean isError = false ) {
+		if ( !variables.active ) {
+			return
+		}
+		try {
+			if ( !request.keyExists( static.STARTED_KEY ) ) {
+				return
+			}
+			var startedAt = request[ static.STARTED_KEY ]
+			request.delete( static.STARTED_KEY )
+			var failed = arguments.isError || ( request[ static.ERROR_KEY ] ?: false )
+			request.delete( static.ERROR_KEY )
+			variables.metrics.record(
+				arguments.route,
+				( createObject( "java", "java.lang.System" ).nanoTime() - startedAt ) / 1000000,
+				failed
+			)
+		} catch ( any e ) {
+		}
+	}
+
+	private void function complain( required string what, required any e ) {
+		try {
+			if ( !isNull( variables.log ) ) {
+				variables.log.warn( "bx-monitor: #arguments.what#: #arguments.e.message#" )
+			}
+		} catch ( any ignored ) {
+		}
+	}
+
+}

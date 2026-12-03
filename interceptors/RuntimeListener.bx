@@ -1,0 +1,16 @@
+/** Starts the reporter once the runtime is up. */
+class {
+
+	function configure() {
+	}
+
+	function onRuntimeStart( data ) {
+		try {
+			if ( server.keyExists( "bxMonitorAgent" ) ) {
+				server.bxMonitorAgent.start()
+			}
+		} catch ( any e ) {
+		}
+	}
+
+}

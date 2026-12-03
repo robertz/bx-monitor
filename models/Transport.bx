@@ -10,7 +10,11 @@ class {
 	}
 
 	function init( required struct settings ) {
-		variables.base = reReplace( trim( toString( arguments.settings.collectorUrl ?: "" ) ), "/+$", "" )
+		// no regex BIFs here: this runs while the module loads, before the runtime's regex cache exists
+		variables.base = trim( toString( arguments.settings.collectorUrl ?: "" ) )
+		while ( right( variables.base, 1 ) == "/" ) {
+			variables.base = left( variables.base, len( variables.base ) - 1 )
+		}
 		variables.apiKey = toString( arguments.settings.apiKey ?: "" )
 		variables.timeoutMs = max( 1, val( arguments.settings.timeoutMs ?: 5000 ) )
 		return this

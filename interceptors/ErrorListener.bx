@@ -1,0 +1,59 @@
+/**
+ * Captures unhandled request errors. The runtime's onError carries the
+ * exception as the first of its listener args and is not followed by
+ * onRequestEnd, so the request is recorded here too. Only the route and
+ * method go into the error's context: no query string, form or headers.
+ */
+class {
+
+	function configure() {
+	}
+
+	function onError( data ) {
+		try {
+			if ( !server.keyExists( "bxMonitorAgent" ) || !server.bxMonitorAgent.isActive() ) {
+				return
+			}
+			var route = route()
+			var thrown = arguments.data.args ?: []
+			if ( arrayLen( thrown ) ) {
+				server.bxMonitorAgent.captureError( thrown[ 1 ], context( route ) )
+			}
+			server.bxMonitorAgent.requestEnded( route, true )
+		} catch ( any e ) {
+		}
+	}
+
+	function onExpressError( data ) {
+		try {
+			if ( !server.keyExists( "bxMonitorAgent" ) || !server.bxMonitorAgent.isActive() ) {
+				return
+			}
+			var thrown = arguments.data.exception ?: arguments.data.error ?: javacast( "null", "" )
+			if ( !isNull( thrown ) ) {
+				var pattern = arguments.data.route ?: ""
+				server.bxMonitorAgent.captureError( thrown, context( isSimpleValue( pattern ) && len( pattern ) ? pattern : route() ) )
+			}
+			server.bxMonitorAgent.markRequestError()
+		} catch ( any e ) {
+		}
+	}
+
+	private string function route() {
+		try {
+			return uCase( cgi.request_method ) & " " & cgi.script_name & cgi.path_info
+		} catch ( any e ) {
+			return ""
+		}
+	}
+
+	private struct function context( required string route ) {
+		var out = {}
+		if ( len( arguments.route ) ) {
+			out[ "route" ] = arguments.route
+			out[ "method" ] = listFirst( arguments.route, " " )
+		}
+		return out
+	}
+
+}

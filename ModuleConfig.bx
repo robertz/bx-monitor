@@ -41,12 +41,36 @@ class {
 			// "": <BoxLang home>/bx-monitor/agent-id
 			agentIdFile           : ""
 		};
+
+		interceptors = [
+			{ class: "interceptors.RuntimeListener", properties: {} },
+			{ class: "interceptors.RequestListener", properties: {} },
+			{ class: "interceptors.ErrorListener", properties: {} }
+		];
 	}
 
 	function onLoad() {
+		try {
+			var agent = new bxModules.bxMonitor.models.Agent( moduleRecord.settings, log, this.version )
+			server.bxMonitorAgent = agent
+			if ( agent.isActive() ) {
+				log.info( "bx-monitor will report to #moduleRecord.settings.collectorUrl#" )
+			} else {
+				log.info( "bx-monitor is disabled: #agent.inactiveReason()#" )
+			}
+		} catch ( any e ) {
+			log.error( "bx-monitor could not load and will do nothing: #e.message#" )
+		}
 	}
 
 	function onUnload() {
+		try {
+			if ( server.keyExists( "bxMonitorAgent" ) ) {
+				server.bxMonitorAgent.shutdown()
+				server.delete( "bxMonitorAgent" )
+			}
+		} catch ( any e ) {
+		}
 	}
 
 }
