@@ -1,12 +1,19 @@
 /**
  * The only place bx-monitor talks to the network: a JSON POST to the
- * collector with connect and read timeouts. Never throws; a failure is
- * { status: 0, error }.
+ * collector. Never throws; a failure is { status: 0, error }.
+ *
+ * HttpURLConnection has connect and read timeouts but none for writing, so a
+ * collector that accepts the connection and never reads would hold a large
+ * heartbeat forever. Each exchange therefore runs on a worker thread, and the
+ * caller disconnects it when twice the timeout has passed.
  */
 class {
 
 	static {
 		MAX_RESPONSE_BYTES = 65536
+		DEFAULT_TIMEOUT_MS = 5000
+		MIN_TIMEOUT_MS     = 250
+		MAX_TIMEOUT_MS     = 120000
 	}
 
 	function init( required struct settings ) {
@@ -16,34 +23,28 @@ class {
 			variables.base = left( variables.base, len( variables.base ) - 1 )
 		}
 		variables.apiKey = toString( arguments.settings.apiKey ?: "" )
-		variables.timeoutMs = max( 1, val( arguments.settings.timeoutMs ?: 5000 ) )
+		variables.timeoutMs = usable( arguments.settings.timeoutMs ?: static.DEFAULT_TIMEOUT_MS )
+		variables.workersName = "bx-monitor-http-" & createUUID()
+		variables.workerPool = javacast( "null", "" )
 		return this
 	}
 
 	/** { status, body, error } */
-	struct function post( required string path, required struct payload, numeric timeoutMs = variables.timeoutMs ) {
+	struct function post( required string path, required struct payload, any timeoutMs ) {
 		var connection = javacast( "null", "" )
 		try {
-			if ( !reFindNoCase( "^https?://[^\s/]+", variables.base ) ) {
-				return { status: 0, body: "", error: "collectorUrl is not an http(s) URL" }
+			var lowered = lCase( variables.base )
+			if ( left( lowered, 7 ) != "http://" && left( lowered, 8 ) != "https://" ) {
+				return failure( "collectorUrl is not an http(s) URL" )
 			}
-			var deadline = getTickCount() + arguments.timeoutMs
+			var limit = isNull( arguments.timeoutMs ) ? variables.timeoutMs : usable( arguments.timeoutMs )
 			var body = jsonSerialize( arguments.payload ).getBytes( "UTF-8" )
 			connection = createObject( "java", "java.net.URI" ).create( variables.base & arguments.path ).toURL().openConnection()
-			connection.setConnectTimeout( javacast( "int", arguments.timeoutMs ) )
-			connection.setReadTimeout( javacast( "int", arguments.timeoutMs ) )
-			connection.setInstanceFollowRedirects( false )
-			connection.setUseCaches( false )
-			connection.setRequestMethod( "POST" )
-			connection.setDoOutput( true )
-			connection.setRequestProperty( "Content-Type", "application/json" )
-			connection.setRequestProperty( "Authorization", "Bearer #variables.apiKey#" )
-			connection.setFixedLengthStreamingMode( javacast( "int", arrayLen( body ) ) )
-			connection.getOutputStream().write( body )
-			var status = connection.getResponseCode()
-			return { status: status, body: readBody( connection, status, deadline ), error: "" }
+			var open = connection
+			var pending = runAsync( () => exchange( open, body, limit ), workers() )
+			return pending.get( javacast( "long", limit * 2 ), createObject( "java", "java.util.concurrent.TimeUnit" ).MILLISECONDS )
 		} catch ( any e ) {
-			return { status: 0, body: "", error: len( e.message ?: "" ) ? e.message : ( e.type ?: "request failed" ) }
+			return failure( ( e.type ?: "" ) contains "TimeoutException" ? "no answer within the timeout" : ( len( e.message ?: "" ) ? e.message : "request failed" ) )
 		} finally {
 			if ( !isNull( connection ) ) {
 				try {
@@ -54,20 +55,59 @@ class {
 		}
 	}
 
-	private string function readBody( required any connection, required numeric status, required numeric deadline ) {
+	void function shutdown() {
+		try {
+			if ( !isNull( variables.workerPool ) ) {
+				executorShutdown( variables.workersName )
+				variables.workerPool = javacast( "null", "" )
+			}
+		} catch ( any e ) {
+		}
+	}
+
+	private struct function exchange( required any connection, required any body, required numeric limit ) {
+		try {
+			arguments.connection.setConnectTimeout( javacast( "int", arguments.limit ) )
+			arguments.connection.setReadTimeout( javacast( "int", arguments.limit ) )
+			arguments.connection.setInstanceFollowRedirects( false )
+			arguments.connection.setUseCaches( false )
+			arguments.connection.setRequestMethod( "POST" )
+			arguments.connection.setDoOutput( true )
+			arguments.connection.setRequestProperty( "Content-Type", "application/json" )
+			arguments.connection.setRequestProperty( "Authorization", "Bearer #variables.apiKey#" )
+			arguments.connection.setFixedLengthStreamingMode( javacast( "int", arrayLen( arguments.body ) ) )
+			arguments.connection.getOutputStream().write( arguments.body )
+			var status = arguments.connection.getResponseCode()
+			return { status: status, body: readBody( arguments.connection, status ), error: "" }
+		} catch ( any e ) {
+			return failure( len( e.message ?: "" ) ? e.message : ( e.type ?: "request failed" ) )
+		}
+	}
+
+	private string function readBody( required any connection, required numeric status ) {
 		var stream = arguments.status >= 400 ? arguments.connection.getErrorStream() : arguments.connection.getInputStream()
 		if ( isNull( stream ) ) {
 			return ""
 		}
-		var collected = createObject( "java", "java.io.ByteArrayOutputStream" ).init()
-		while ( collected.size() < static.MAX_RESPONSE_BYTES && getTickCount() < arguments.deadline ) {
-			var chunk = stream.readNBytes( javacast( "int", min( 8192, static.MAX_RESPONSE_BYTES - collected.size() ) ) )
-			if ( arrayLen( chunk ) == 0 ) {
-				break
-			}
-			collected.write( chunk, 0, arrayLen( chunk ) )
+		return createObject( "java", "java.lang.String" ).init( stream.readNBytes( javacast( "int", static.MAX_RESPONSE_BYTES ) ), "UTF-8" )
+	}
+
+	private struct function failure( required string reason ) {
+		return { status: 0, body: "", error: arguments.reason }
+	}
+
+	private numeric function usable( any timeoutMs ) {
+		if ( isNull( arguments.timeoutMs ) || !isNumeric( arguments.timeoutMs ) || arguments.timeoutMs <= 0 ) {
+			return static.DEFAULT_TIMEOUT_MS
 		}
-		return collected.toString( "UTF-8" )
+		return int( min( max( arguments.timeoutMs, static.MIN_TIMEOUT_MS ), static.MAX_TIMEOUT_MS ) )
+	}
+
+	private any function workers() {
+		if ( isNull( variables.workerPool ) ) {
+			variables.workerPool = executorNew( variables.workersName, "cached" )
+		}
+		return variables.workerPool
 	}
 
 }

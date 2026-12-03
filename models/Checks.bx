@@ -10,8 +10,9 @@ class {
 		MAX_DETAIL = 500
 	}
 
-	function init( required struct settings ) {
+	function init( required struct settings, any redactor ) {
 		variables.settings = arguments.settings
+		variables.redactor = arguments.redactor ?: new Redactor( arguments.settings )
 		variables.timeoutMs = max( 1, val( arguments.settings.checkTimeoutMs ?: 5000 ) )
 		variables.custom = createObject( "java", "java.util.concurrent.ConcurrentHashMap" ).init()
 		variables.inFlight = createObject( "java", "java.util.concurrent.ConcurrentHashMap" ).init()
@@ -42,7 +43,7 @@ class {
 				results.append( runOne( name, variables.custom.get( name ) ) )
 			}
 		} catch ( any e ) {
-			results.append( { name: "bx-monitor:checks", status: "down", latencyMs: 0, detail: clip( e.message ) } )
+			results.append( { name: "bx-monitor:checks", status: "down", latencyMs: 0, detail: failure( e.message ) } )
 		}
 		return results
 	}
@@ -85,18 +86,18 @@ class {
 			variables.inFlight.put( arguments.name, future )
 			var outcome = future.get( javacast( "long", variables.timeoutMs ), createObject( "java", "java.util.concurrent.TimeUnit" ).MILLISECONDS )
 			if ( !outcome.ok ) {
-				result.detail = clip( outcome.message )
+				result.detail = failure( outcome.message )
 			} else if ( isNull( outcome.value ) || !isStruct( outcome.value ) || !static.STATUSES.findNoCase( toString( outcome.value.status ?: "" ) ) ) {
 				result.detail = "check returned an invalid result"
 			} else {
 				result.status = lCase( outcome.value.status )
-				result.detail = clip( outcome.value.detail ?: "" )
+				result.detail = clip( variables.redactor.mode() == "full" ? outcome.value.detail ?: "" : variables.redactor.redactString( toText( outcome.value.detail ?: "" ) ) )
 			}
 		} catch ( any e ) {
 			if ( ( e.type ?: "" ) contains "TimeoutException" ) {
 				result.detail = "timed out after #variables.timeoutMs# ms"
 			} else {
-				result.detail = clip( e.message )
+				result.detail = failure( e.message )
 			}
 		}
 		result.latencyMs = getTickCount() - started
@@ -135,8 +136,20 @@ class {
 		}
 	}
 
+	/** An exception's message is the app's text, not ours: it gets the same treatment as an error's. */
+	private string function failure( any message ) {
+		if ( variables.redactor.mode() == "none" ) {
+			return "check failed"
+		}
+		return clip( variables.redactor.mode() == "full" ? toText( arguments.message ?: "" ) : variables.redactor.redactString( toText( arguments.message ?: "" ) ) )
+	}
+
+	private string function toText( any text ) {
+		return isNull( arguments.text ) || !isSimpleValue( arguments.text ) ? "" : toString( arguments.text )
+	}
+
 	private string function clip( any text ) {
-		var value = isNull( arguments.text ) || !isSimpleValue( arguments.text ) ? "" : toString( arguments.text )
+		var value = toText( arguments.text ?: "" )
 		return len( value ) > static.MAX_DETAIL ? left( value, static.MAX_DETAIL ) : value
 	}
 

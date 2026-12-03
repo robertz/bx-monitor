@@ -1,6 +1,6 @@
 # bx-monitor
 
-A BoxLang module that reports a server's health to a collector **you** host. It is **outbound only**: it opens no listener, adds no route and accepts no inbound connection. It makes HTTPS POSTs to one URL you configure, and that is all the network it uses. Everything it sends is documented in [docs/PROTOCOL.md](docs/PROTOCOL.md), and you can print it yourself with the [stub collector](#see-exactly-what-is-sent) before pointing it at anything real.
+A BoxLang module that reports a server's health to a collector **you** host. It is **outbound only**: it opens no listener, adds no route and accepts no inbound connection. It makes POSTs to the one URL you configure (use `https://`), and that is all the network it uses. Everything it sends is documented in [docs/PROTOCOL.md](docs/PROTOCOL.md), and you can print it yourself with the [stub collector](#see-exactly-what-is-sent) before pointing it at anything real.
 
 It works in any BoxLang runtime (MiniServer, CommandBox, CLI, servlet, Lambda) because it pushes: only the collector has to be reachable, so servers behind NAT or a tunnel need nothing opened.
 
@@ -58,8 +58,8 @@ Use `${env.NAME}` or `${env.NAME:default}` with a non-empty default. BoxLang 1.1
 | `serverName` | `""` | Name shown by the collector. Empty means the host name. |
 | `environment` | `"production"` | Free text. |
 | `tags` | `[]` | Free text labels. |
-| `heartbeatIntervalSec` | `30` | Used until the collector's register response sets its own (5 to 3600 seconds). |
-| `timeoutMs` | `5000` | Connect and read timeout for every call to the collector. |
+| `heartbeatIntervalSec` | `30` | Used until the collector's register response sets its own. 5 to 3600 seconds from either; anything else means 30. |
+| `timeoutMs` | `5000` | Connect and read timeout for a call to the collector; a call is abandoned outright after twice this. 250 to 120000; anything unusable means 5000. |
 | `datasources` | `[]` | Datasource names to ping before each heartbeat. |
 | `datasourceCheckSql` | `"SELECT 1"` | The ping. |
 | `diskPaths` | `[]` | Paths whose free space is checked. |
@@ -95,9 +95,11 @@ The three payloads, in full, are in [docs/PROTOCOL.md](docs/PROTOCOL.md). In sho
 
 What is never sent: request or response bodies, headers, cookies, form fields, query strings, session or application data, environment variables, source code. An error's context holds the route and HTTP method and nothing else, unless you add to it yourself with `monitorCaptureException()`.
 
+Two things are sent as they are, in every mode: **route names** (the HTTP method and script path, or BoxExpress's route pattern) and an error's **type**. If your URLs carry a secret in the path itself, it will appear in the route.
+
 ## Redaction
 
-Errors are the one place application data could leak, so they are redacted before they leave. `errorDetail` chooses how much is sent:
+Errors and failing health checks are where application data could leak, so their text is redacted before it leaves. `errorDetail` chooses how much is sent:
 
 | `errorDetail` | Sent for each error |
 |---|---|
@@ -107,9 +109,10 @@ Errors are the one place application data could leak, so they are redacted befor
 
 In `"redacted"` mode:
 
-- **Struct keys.** In the error's context, any key that contains a `redactKeys` entry, in any letter case, has its value replaced with `[redacted]`, at any depth. Matching is by substring, so `dbPassword` and `X-Api_Key` are caught. So is `sessionCount`: over-redacting is the intended failure mode.
+- **Struct keys.** In the error's context, any key that contains a `redactKeys` entry has its value replaced with `[redacted]`, at any depth. Letter case, hyphens and underscores are ignored and matching is by substring, so `dbPassword`, `X-Api-Key` and `api_key` are all caught. So is `sessionCount`: over-redacting is the intended failure mode.
+- **Credentials in URLs.** `jdbc:mysql://admin:hunter2@db/app` becomes `jdbc:mysql://[redacted]@db/app`.
 - **Query strings.** Every value after `?` or `&` is replaced: `/a?id=42&q=x` becomes `/a?id=[redacted]&q=[redacted]`.
-- **`key=value` and `key: value` in text**, for every `redactKeys` entry, including quoted JSON values and `Authorization` headers with their scheme.
+- **`key=value` and `key: value` in text**, for every `redactKeys` entry in any of those spellings, including JSON (escaped or not) and `Authorization` headers with their scheme. A `Cookie` header is removed to the end of its line.
 - **Bearer tokens** anywhere in text.
 - **Your own patterns.** Each `redactPatterns` entry is applied to the message, detail, stack trace and every string in the context. A pattern that doesn't compile is skipped.
 
@@ -129,7 +132,9 @@ detail:  GET /login?email=[redacted]&next=[redacted]
 context: { route: "POST /login", apiToken: "[redacted]" }
 ```
 
-Limits worth knowing: redaction is pattern matching, so a secret in free text with no recognisable key next to it (`the code is 8841`) is not caught unless a `redactPatterns` entry matches it. If that worries you, use `errorDetail: "none"`. Contexts are walked six levels deep and 500 values wide; anything beyond is replaced with `[truncated]`. Strings are cut at 8000 characters.
+A health check's `detail` gets the same treatment: the message of a check that throws (a JDBC driver's, say) is redacted, and with `errorDetail: "none"` it is replaced by `check failed`.
+
+Limits worth knowing: redaction is pattern matching. A secret in free text with no recognisable key next to it (`the code is 8841`), or next to a key but without `=` or `:` (`with password 'hunter2'`, `<password>hunter2</password>`), is not caught unless a `redactPatterns` entry matches it. If that worries you, use `errorDetail: "none"`. A context is copied six levels deep and 500 values in all; the rest is replaced with `[truncated]`. Message, detail and stack trace are each cut at 8000 characters, in every mode.
 
 The **fingerprint** groups repeats of the same error: a SHA-1 of the exception type and the first five application frames of its stack. Runtime, JDK and web-server frames are skipped (every `throw` shares them); when a stack has no application frames, they are used without line numbers.
 
@@ -158,11 +163,11 @@ try {
 }
 ```
 
-Both functions do nothing when the module is disabled, so you can leave the calls in place everywhere.
+Both functions do nothing when the module is disabled and never throw, whatever they are given (a context that isn't a struct is sent as `{ value: ... }`), so you can leave the calls in place everywhere, including inside `catch` blocks.
 
 ## How it works
 
-- **One background thread** does all the network I/O. `onRuntimeStart` starts it; the module's `onUnload` stops it and sends the goodbye with a 2 second limit.
+- **One background thread** runs the reporting loop, and no request thread ever touches the network. `onRuntimeStart` starts the loop. The module's `onUnload` stops it, waits up to a second for a cycle that is under way, and sends the goodbye with a 2 second limit; nothing is sent after the goodbye.
 - **Your request threads only write to memory.** The runtime's `onRequestStart` / `onRequestEnd` / `onError` events (and BoxExpress's `onExpressRequestStart` / `onExpressRequestEnd` / `onExpressError` when it announces them) add to a per-route histogram and a bounded error queue. Every one of those calls is wrapped so nothing it does can throw into your app. Redacting and fingerprinting an error happens later, on the background thread.
 - **Bounded memory.** Request timings are a fixed-size histogram per route, never a list of requests. At most ten times `maxRoutesPerHeartbeat` routes are tracked; more are counted as `<other>`. At most `maxBufferedErrors` errors are held.
 - **Collector down?** The wait between attempts doubles from 5 seconds to a 5 minute cap. Request stats for the missed intervals are merged into the next heartbeat that gets through; errors wait in their queue. Your app is not told and does not notice.
@@ -177,7 +182,7 @@ Measured on BoxLang 1.19.0 MiniServer on an Apple-silicon Mac with `scripts/meas
 | Launch to first answered request | 697–728 ms | 742–789 ms | 778–801 ms |
 | Mean request time (trivial page, over loopback) | 1.09–1.17 ms | 1.18–1.28 ms | 1.34–1.88 ms |
 
-So installing the module adds roughly 50 to 80 ms to startup (BoxLang loading the module), and a dead collector adds nothing a request waits on. In-process, timing a request takes about 45 microseconds and capturing an error about 0.35 ms. The request means above differ by less than the run-to-run noise of the measurement, so read them as "a fraction of a millisecond at most", not as exact figures. The first start after installing or upgrading is slower by a few hundred milliseconds while BoxLang compiles the module.
+So installing the module adds roughly 50 to 80 ms to startup (BoxLang loading the module), and a dead collector adds nothing a request waits on. In-process, timing a request takes about 45 microseconds and capturing an error about 0.4 ms (the redaction itself happens later, on the background thread). The request means above differ by less than the run-to-run noise of the measurement, so read them as "a fraction of a millisecond at most", not as exact figures. The first start after installing or upgrading is slower by a few hundred milliseconds while BoxLang compiles the module.
 
 ### Verified on a real runtime
 
@@ -194,11 +199,15 @@ The collector knows a server by an agent id, a UUID generated on first start and
 
 Where the file can't be written (Lambda, a read-only filesystem), the id is derived from `serverName` and `environment` instead, and the module logs that it did so. That id is stable but not unique: **two servers with the same name and environment will share it** and appear as one. Give them different names, or point `agentIdFile` at somewhere writable.
 
+On an ephemeral filesystem that is writable (most containers), the file is written but gone with the container, so every new container registers as a new server and the old one shows as lost. Mount `agentIdFile` on a volume to keep one identity.
+
 ## Limitations
 
 - p50 and p95 are the upper bound of a histogram bucket (a 12 ms request reports as 15 ms), not exact values.
 - Without BoxExpress's events, a route is the HTTP method and script path (`GET /index.bxm`), so an app that puts ids in the path produces many routes; the route cap keeps that bounded.
 - A request for a missing template raises `onError` in BoxLang, so it is counted and reported as an error.
+- Datasource checks run on a background thread, outside any application. Datasources defined in `boxlang.json` are checked; ones defined only in an `Application.bx` have not been verified to be visible there.
+- An answer from the collector other than the ones the protocol names (a `400`, say) is treated like an unreachable collector and retried with backoff.
 - A short CLI script registers on every run. Set `enabled` to `false` for CLI use if that is noise.
 - `runtimeType` is `miniserver`, `commandbox`, `cli`, `servlet`, `lambda` or `unknown`. Only `miniserver` and `cli` have been checked on a real runtime.
 - BoxExpress's `onExpress*` events didn't exist when this was written. The listeners read `route`, `method`, `statusCode` and `exception` from the event and fall back to the runtime's events when those aren't there.

@@ -205,6 +205,16 @@ class extends="testbox.system.BaseSpec" {
 					expect( entry.context ).toBeEmpty()
 				} )
 
+				it( "holds at most 8000 characters of message, detail and stack, even with errorDetail full", () => {
+					var buffer = make( { errorDetail: "full" } )
+					var big = repeatString( "x", 100000 )
+					buffer.capture( { message: big, detail: big, stackTrace: big } )
+					var entry = buffer.drain().errors[ 1 ]
+					expect( len( entry.message ) ).toBe( 8000 )
+					expect( len( entry.detail ) ).toBe( 8000 )
+					expect( len( entry.stackTrace ) ).toBe( 8000 )
+				} )
+
 				it( "never throws on a string", () => {
 					var buffer = make()
 					buffer.capture( "just text" )

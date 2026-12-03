@@ -15,9 +15,6 @@ class {
 		variables.log = arguments.log ?: javacast( "null", "" )
 		variables.environment = toString( arguments.settings.environment ?: "" )
 		variables.name = trim( toString( arguments.settings.serverName ?: "" ) )
-		if ( !len( variables.name ) ) {
-			variables.name = hostName()
-		}
 		variables.file = trim( toString( arguments.settings.agentIdFile ?: "" ) )
 		if ( !len( variables.file ) ) {
 			variables.file = server.boxlang.runtimeHome & "/bx-monitor/agent-id"
@@ -44,7 +41,11 @@ class {
 		return variables.file
 	}
 
+	/** The configured name, or the host name. Looked up on first use, never while the module loads: a host that can't resolve its own name can take seconds. */
 	string function serverName() {
+		if ( !len( variables.name ) ) {
+			variables.name = hostName()
+		}
 		return variables.name
 	}
 
@@ -76,7 +77,7 @@ class {
 			variables.id = fresh
 			variables.from = "file"
 		} catch ( any e ) {
-			var seed = "#variables.name#|#variables.environment#"
+			var seed = "#serverName()#|#variables.environment#"
 			variables.id = lCase( createObject( "java", "java.util.UUID" ).nameUUIDFromBytes( seed.getBytes( "UTF-8" ) ).toString() )
 			variables.from = "derived"
 			if ( !isNull( variables.log ) ) {

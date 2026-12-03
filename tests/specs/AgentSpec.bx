@@ -151,6 +151,26 @@ class extends="testbox.system.BaseSpec" {
 					expect( lastHeartbeat().errors[ 1 ].context.route ).toBe( "GET /a" )
 				} )
 
+				it( "captureError accepts a context that is not a struct", () => {
+					var agent = make()
+					agent.captureError( { message: "a" }, "syncFeeds" )
+					agent.captureError( { message: "b" }, [ 1, 2 ] )
+					agent.captureError( { message: "c" } )
+					agent.reporter().cycle()
+					agent.reporter().cycle()
+					var errors = lastHeartbeat().errors
+					expect( errors.len() ).toBe( 3 )
+					expect( errors[ 1 ].context.value ).toBe( "syncFeeds" )
+				} )
+
+				it( "registerCheck ignores something that is not a function", () => {
+					var agent = make()
+					agent.registerCheck( "bad", "not a function" )
+					agent.reporter().cycle()
+					agent.reporter().cycle()
+					expect( lastHeartbeat().checks ).toBeEmpty()
+				} )
+
 				it( "captureError respects captureErrors: false", () => {
 					var agent = make( { captureErrors: false } )
 					agent.captureError( { message: "x" } )

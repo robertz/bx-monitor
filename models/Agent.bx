@@ -33,14 +33,15 @@ class {
 		if ( variables.active ) {
 			variables.metrics = new MetricsBuffer( arguments.settings )
 			variables.errors = new ErrorBuffer( arguments.settings, new Redactor( arguments.settings ) )
-			variables.checks = new Checks( arguments.settings )
+			variables.transport = new Transport( arguments.settings )
+			variables.checks = new Checks( arguments.settings, new Redactor( arguments.settings ) )
 			variables.sender = new Reporter(
 				settings     = arguments.settings,
 				identity     = new AgentIdentity( arguments.settings, arguments.log ?: javacast( "null", "" ) ),
 				metrics      = variables.metrics,
 				errors       = variables.errors,
 				checks       = variables.checks,
-				transport    = new Transport( arguments.settings ),
+				transport    = variables.transport,
 				log          = arguments.log ?: javacast( "null", "" ),
 				agentVersion = arguments.agentVersion
 			)
@@ -96,25 +97,42 @@ class {
 		}
 		try {
 			variables.sender.stop()
+		} catch ( any e ) {
+		}
+		try {
 			variables.sender.deregister()
 		} catch ( any e ) {
 		}
 		variables.checks.shutdown()
+		variables.transport.shutdown()
 	}
 
-	void function captureError( any exception, struct context = {} ) {
+	/** context: a struct; anything else is kept as { value: ... } */
+	void function captureError( any exception, any context ) {
 		if ( !variables.active || !variables.captureErrors ) {
 			return
 		}
-		variables.errors.capture( arguments.exception ?: javacast( "null", "" ), arguments.context )
+		try {
+			var extra = {}
+			if ( !isNull( arguments.context ) ) {
+				extra = isStruct( arguments.context ) && !isObject( arguments.context ) ? arguments.context : { value: arguments.context }
+			}
+			variables.errors.capture( arguments.exception ?: javacast( "null", "" ), extra )
+		} catch ( any e ) {
+		}
 	}
 
-	void function registerCheck( required string name, required function check ) {
+	void function registerCheck( any name, any check ) {
 		if ( !variables.active ) {
 			return
 		}
 		try {
-			variables.checks.register( arguments.name, arguments.check )
+			if ( isNull( arguments.name ) || isNull( arguments.check ) || !isSimpleValue( arguments.name ) || !len( arguments.name ) ) {
+				return
+			}
+			if ( isCustomFunction( arguments.check ) || isClosure( arguments.check ) ) {
+				variables.checks.register( toString( arguments.name ), arguments.check )
+			}
 		} catch ( any e ) {
 		}
 	}

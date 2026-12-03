@@ -1,8 +1,9 @@
 /**
- * Removes secrets from everything that leaves the server in an error report.
- * Struct keys are matched against redactKeys (case-insensitive, substring);
- * strings lose query-string values, key=value / key: value pairs for the same
- * keys, Bearer tokens, and anything matching redactPatterns.
+ * Removes secrets from everything free-text that leaves the server. Struct
+ * keys are matched against redactKeys (case-insensitive, substring, ignoring
+ * hyphens and underscores); strings lose credentials in URLs, Cookie headers,
+ * query-string values, key=value / key: value pairs for the same keys, Bearer
+ * tokens, and anything matching redactPatterns.
  */
 class {
 
@@ -15,23 +16,44 @@ class {
 	}
 
 	function init( required struct settings ) {
-		variables.mode = lCase( arguments.settings.errorDetail ?: "redacted" )
-		if ( !listFind( "full,redacted,none", variables.mode ) ) {
-			variables.mode = "redacted"
+		variables.detailMode = lCase( toString( arguments.settings.errorDetail ?: "redacted" ) )
+		if ( !listFind( "full,redacted,none", variables.detailMode ) ) {
+			variables.detailMode = "redacted"
 		}
-		variables.keys = ( arguments.settings.redactKeys ?: [] )
-			.filter( ( key ) => isSimpleValue( key ) && len( trim( key ) ) )
-			.map( ( key ) => lCase( trim( key ) ) )
+		variables.keys = []
+		for ( var key in arguments.settings.redactKeys ?: [] ) {
+			if ( isSimpleValue( key ) ) {
+				var normal = normalize( key )
+				if ( len( normal ) && !variables.keys.contains( normal ) ) {
+					variables.keys.append( normal )
+				}
+			}
+		}
 
 		var Pattern = createObject( "java", "java.util.regex.Pattern" )
-		variables.queryPattern = Pattern.compile( "([?&][^=&\s##]+)=[^&\s##""']*" )
+		var dq = '"'
+		var quote = "\\?[#dq#']?"
+		var value = "(?:\\?#dq#[^#dq#\\]*\\?#dq#|'[^']*'|[^\s&,;#dq#'\\]+)"
+
+		variables.userInfoPattern = Pattern.compile( "://[^/\s:@]*:[^@\s/]+@" )
+		variables.queryPattern = Pattern.compile( "([?&][^=&\s##]+)=[^&\s###dq#']*" )
 		variables.bearerPattern = Pattern.compile( "(?i)\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}" )
+		variables.cookiePattern = javacast( "null", "" )
 		variables.keyPattern = javacast( "null", "" )
 		if ( variables.keys.len() ) {
-			var alternatives = variables.keys.map( ( key ) => Pattern.quote( key ) ).toList( "|" )
-			variables.keyPattern = Pattern.compile(
-				"(?i)((?:#alternatives#)[""']?\s*[=:]\s*)(?:(?:Bearer|Basic)\s+)?(?:""[^""]*""|'[^']*'|[^\s&,;""']+)"
-			)
+			// each key matches with or without - or _ between its letters: apikey, api_key, Api-Key
+			var alternatives = variables.keys.map( ( key ) => {
+				var letters = []
+				for ( var i = 1; i <= len( key ); i++ ) {
+					letters.append( Pattern.quote( mid( key, i, 1 ) ) )
+				}
+				return letters.toList( "[-_]?" )
+			} ).toList( "|" )
+			variables.keyPattern = Pattern.compile( "(?i)((?:#alternatives#)#quote#\s*[=:]\s*)(?:(?:Bearer|Basic)\s+)?#value#" )
+			if ( variables.keys.filter( ( key ) => find( "cookie", key ) > 0 ).len() ) {
+				// a Cookie header is a list of name=value pairs: all of it goes
+				variables.cookiePattern = Pattern.compile( "(?i)((?:set-?)?cookie#quote#\s*[=:]\s*)[^\r\n]*" )
+			}
 		}
 		variables.customPatterns = []
 		for ( var source in arguments.settings.redactPatterns ?: [] ) {
@@ -43,8 +65,17 @@ class {
 		return this
 	}
 
+	/** "full", "redacted" or "none" */
+	string function mode() {
+		return variables.detailMode
+	}
+
 	string function redactString( required string input ) {
-		var out = arguments.input
+		var out = clip( arguments.input )
+		out = variables.userInfoPattern.matcher( out ).replaceAll( "://#static.PLACEHOLDER#@" )
+		if ( !isNull( variables.cookiePattern ) ) {
+			out = variables.cookiePattern.matcher( out ).replaceAll( "$1#static.PLACEHOLDER#" )
+		}
 		out = variables.queryPattern.matcher( out ).replaceAll( "$1=#static.PLACEHOLDER#" )
 		if ( !isNull( variables.keyPattern ) ) {
 			out = variables.keyPattern.matcher( out ).replaceAll( "$1#static.PLACEHOLDER#" )
@@ -53,9 +84,15 @@ class {
 		for ( var pattern in variables.customPatterns ) {
 			out = pattern.matcher( out ).replaceAll( static.PLACEHOLDER )
 		}
-		return len( out ) > static.MAX_STRING ? left( out, static.MAX_STRING ) : out
+		return clip( out )
 	}
 
+	/** At most 8000 characters of the text, untouched. */
+	string function clip( required string input ) {
+		return len( arguments.input ) > static.MAX_STRING ? left( arguments.input, static.MAX_STRING ) : arguments.input
+	}
+
+	/** A redacted copy, at most 6 levels deep and 500 values in all; the rest becomes "[truncated]". */
 	any function redactValue( any value, numeric depth = 0, struct budget = { nodes: 0 } ) {
 		if ( isNull( arguments.value ) ) {
 			return ""
@@ -86,10 +123,10 @@ class {
 			stackTrace : toText( arguments.err.stackTrace ?: "" ),
 			context    : arguments.err.context ?: {}
 		}
-		if ( variables.mode == "none" ) {
+		if ( variables.detailMode == "none" ) {
 			return { message: "", detail: "", stackTrace: "", context: {} }
 		}
-		if ( variables.mode == "full" ) {
+		if ( variables.detailMode == "full" ) {
 			return given
 		}
 		var context = redactValue( given.context )
@@ -101,10 +138,14 @@ class {
 		}
 	}
 
+	private string function normalize( required string key ) {
+		return lCase( trim( arguments.key ) ).replace( "-", "", "all" ).replace( "_", "", "all" )
+	}
+
 	private boolean function isSensitiveKey( required string key ) {
-		var lowered = lCase( arguments.key )
+		var normal = normalize( arguments.key )
 		for ( var candidate in variables.keys ) {
-			if ( find( candidate, lowered ) ) {
+			if ( find( candidate, normal ) ) {
 				return true
 			}
 		}
@@ -114,7 +155,12 @@ class {
 	private struct function redactStruct( required struct value, required numeric depth, required struct budget ) {
 		var out = {}
 		for ( var key in arguments.value.keyArray() ) {
+			if ( arguments.budget.nodes > static.MAX_NODES ) {
+				out[ static.TRUNCATED ] = true
+				break
+			}
 			if ( isSensitiveKey( toString( key ) ) ) {
+				arguments.budget.nodes++
 				out[ key ] = static.PLACEHOLDER
 			} else {
 				out[ key ] = redactValue( arguments.value[ key ] ?: javacast( "null", "" ), arguments.depth + 1, arguments.budget )
@@ -126,6 +172,10 @@ class {
 	private array function redactArray( required array value, required numeric depth, required struct budget ) {
 		var out = []
 		for ( var i = 1; i <= arguments.value.len(); i++ ) {
+			if ( arguments.budget.nodes > static.MAX_NODES ) {
+				out.append( static.TRUNCATED )
+				break
+			}
 			out.append( redactValue( arguments.value[ i ] ?: javacast( "null", "" ), arguments.depth + 1, arguments.budget ) )
 		}
 		return out

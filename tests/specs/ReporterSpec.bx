@@ -67,6 +67,7 @@ class extends="testbox.system.BaseSpec" {
 				variables.built.each( ( parts ) => {
 					parts.reporter.stop()
 					parts.checks.shutdown()
+					parts.transport.shutdown()
 				} )
 				variables.stub.stop()
 				directoryDelete( variables.folder, true )
@@ -112,6 +113,22 @@ class extends="testbox.system.BaseSpec" {
 						expect( parts.reporter.cycle() ).toBe( 30000, "body: #body#" )
 						expect( parts.reporter.state().registered ).toBeTrue()
 					}
+				} )
+
+			} )
+
+			describe( "settings", () => {
+
+				it( "falls back to 30 s when heartbeatIntervalSec is unusable", () => {
+					stub.respond( REGISTER, { status: 200, body: "{}" } )
+					for ( var bad in [ 0, -5, "", "abc", 99999999 ] ) {
+						expect( build( { heartbeatIntervalSec: bad } ).reporter.cycle() ).toBe( 30000, "heartbeatIntervalSec: #bad#" )
+					}
+				} )
+
+				it( "sends tags as an array even when the setting is a list", () => {
+					build( { tags: "a,b" } ).reporter.cycle()
+					expect( stub.received( REGISTER )[ 1 ].body.tags ).toBe( [ "a", "b" ] )
 				} )
 
 			} )
@@ -389,6 +406,21 @@ class extends="testbox.system.BaseSpec" {
 					parts.reporter.start()
 					sleep( 800 )
 					expect( stub.received( REGISTER ).len() ).toBe( 1 )
+				} )
+
+				it( "sends nothing more once stopped, even when a heartbeat was in flight", () => {
+					stub.respond( HEARTBEAT, [ { status: 409, delayMs: 600 }, { status: 204 } ] )
+					var parts = build()
+					parts.reporter.cycle()
+					var inFlight = runAsync( () => parts.reporter.cycle() )
+					sleep( 150 )
+					parts.reporter.stop()
+					parts.reporter.deregister()
+					inFlight.get()
+					expect( stub.received( REGISTER ).len() ).toBe( 1 )
+					expect( heartbeats().len() ).toBe( 1 )
+					expect( stub.received( DEREGISTER ).len() ).toBe( 1 )
+					expect( parts.reporter.state().registered ).toBeFalse()
 				} )
 
 				it( "stop() without start() is harmless", () => {

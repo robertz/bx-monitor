@@ -30,9 +30,9 @@ class {
 				pending    : true,
 				occurredAt : createObject( "java", "java.time.Instant" ).now().truncatedTo( createObject( "java", "java.time.temporal.ChronoUnit" ).SECONDS ).toString(),
 				type       : raw.type,
-				message    : raw.message,
-				detail     : raw.detail,
-				stackTrace : firstLines( raw.stackTrace, variables.maxFrames ),
+				message    : variables.redactor.clip( raw.message ),
+				detail     : variables.redactor.clip( raw.detail ),
+				stackTrace : variables.redactor.clip( firstLines( raw.stackTrace, variables.maxFrames ) ),
 				context    : variables.redactor.redactError( { context: arguments.context } ).context
 			} )
 			enforceBound()

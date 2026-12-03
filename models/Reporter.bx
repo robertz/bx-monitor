@@ -12,6 +12,7 @@ class {
 		BACKOFF_BASE_MS    = 5000
 		BACKOFF_CAP_MS     = 300000
 		DEREGISTER_TIMEOUT = 2000
+		STOP_WAIT_MS       = 1000
 		MIN_INTERVAL_SEC   = 5
 		MAX_INTERVAL_SEC   = 3600
 	}
@@ -34,12 +35,15 @@ class {
 		variables.transport = arguments.transport
 		variables.log = arguments.log ?: javacast( "null", "" )
 		variables.agentVersion = arguments.agentVersion
-		variables.intervalSec = max( 1, val( arguments.settings.heartbeatIntervalSec ?: 30 ) )
+		var configured = arguments.settings.heartbeatIntervalSec ?: 30
+		variables.intervalSec = isNumeric( configured ) && configured >= static.MIN_INTERVAL_SEC && configured <= static.MAX_INTERVAL_SEC ? int( configured ) : 30
 		variables.registered = false
 		variables.failures = 0
 		variables.refusalLogged = false
 		variables.running = createObject( "java", "java.util.concurrent.atomic.AtomicBoolean" ).init( false )
+		variables.halted = createObject( "java", "java.util.concurrent.atomic.AtomicBoolean" ).init( false )
 		variables.stopSignal = javacast( "null", "" )
+		variables.loopEnded = javacast( "null", "" )
 		variables.executorName = "bx-monitor-" & createUUID()
 		return this
 	}
@@ -58,26 +62,40 @@ class {
 		if ( !variables.running.compareAndSet( false, true ) ) {
 			return
 		}
+		variables.halted.set( false )
 		var signal = createObject( "java", "java.util.concurrent.CountDownLatch" ).init( 1 )
+		var ended = createObject( "java", "java.util.concurrent.CountDownLatch" ).init( 1 )
 		variables.stopSignal = signal
+		variables.loopEnded = ended
 		var running = variables.running
 		var unit = createObject( "java", "java.util.concurrent.TimeUnit" ).MILLISECONDS
 		runAsync( () => {
-			while ( running.get() ) {
-				var waitMs = cycle()
-				if ( signal.await( javacast( "long", waitMs ), unit ) ) {
-					break
+			try {
+				while ( running.get() ) {
+					var waitMs = cycle()
+					if ( signal.await( javacast( "long", waitMs ), unit ) ) {
+						break
+					}
 				}
+			} finally {
+				ended.countDown()
 			}
 		}, executorNew( variables.executorName, "single" ) )
 	}
 
+	/**
+	 * After this nothing but deregister() is sent, even by a cycle that was
+	 * already under way: a heartbeat arriving after the goodbye would make a
+	 * clean stop look like a lost server. Waits up to a second for the loop.
+	 */
 	void function stop() {
+		variables.halted.set( true )
 		if ( !variables.running.compareAndSet( true, false ) ) {
 			return
 		}
 		try {
 			variables.stopSignal.countDown()
+			variables.loopEnded.await( javacast( "long", static.STOP_WAIT_MS ), createObject( "java", "java.util.concurrent.TimeUnit" ).MILLISECONDS )
 			executorShutdown( variables.executorName )
 		} catch ( any e ) {
 		}
@@ -117,7 +135,7 @@ class {
 			"agentId"         : variables.identity.get(),
 			"name"            : variables.identity.serverName(),
 			"environment"     : toString( variables.settings.environment ?: "" ),
-			"tags"            : variables.settings.tags ?: [],
+			"tags"            : tags(),
 			"host"            : variables.identity.hostName(),
 			"runtime"         : {
 				"boxlangVersion" : toString( server.boxlang.version ),
@@ -150,7 +168,7 @@ class {
 	}
 
 	private struct function register() {
-		var response = variables.transport.post( "/api/v1/register", buildRegister() )
+		var response = send( "/api/v1/register", buildRegister() )
 		if ( isAccepted( response ) ) {
 			variables.registered = true
 			adoptInterval( response.body )
@@ -162,13 +180,13 @@ class {
 		var rawMetrics = variables.metrics.take()
 		var drained = variables.errors.drain()
 		var payload = buildHeartbeat( rawMetrics ?: javacast( "null", "" ), drained, variables.checks.run() )
-		var response = variables.transport.post( "/api/v1/heartbeat", payload )
+		var response = send( "/api/v1/heartbeat", payload )
 
 		if ( response.status == 409 ) {
 			variables.registered = false
 			response = register()
 			if ( isAccepted( response ) ) {
-				response = variables.transport.post( "/api/v1/heartbeat", payload )
+				response = send( "/api/v1/heartbeat", payload )
 			}
 		}
 		var errorsGivenUp = false
@@ -176,13 +194,13 @@ class {
 			payload.errors = drained.errors.map( ( entry ) => {
 				return { "occurredAt": entry.occurredAt, "fingerprint": entry.fingerprint, "type": entry.type, "message": "", "detail": "", "stackTrace": "", "context": {} }
 			} )
-			response = variables.transport.post( "/api/v1/heartbeat", payload )
+			response = send( "/api/v1/heartbeat", payload )
 		}
 		if ( response.status == 413 ) {
 			errorsGivenUp = true
 			payload.errors = []
 			payload.droppedErrors = drained.dropped + drained.errors.len()
-			response = variables.transport.post( "/api/v1/heartbeat", payload )
+			response = send( "/api/v1/heartbeat", payload )
 		}
 
 		if ( !isAccepted( response ) ) {
@@ -196,6 +214,13 @@ class {
 			}
 		}
 		return settle( response )
+	}
+
+	private struct function send( required string path, required struct payload ) {
+		if ( variables.halted.get() ) {
+			return { status: 0, body: "", error: "stopped" }
+		}
+		return variables.transport.post( arguments.path, arguments.payload )
 	}
 
 	private numeric function settle( required struct response ) {
@@ -213,7 +238,7 @@ class {
 			}
 			return static.BACKOFF_CAP_MS
 		}
-		if ( variables.failures == 0 ) {
+		if ( variables.failures == 0 && !variables.halted.get() ) {
 			say( "warn", "bx-monitor: the collector is not reachable (#arguments.response.status == 0 ? arguments.response.error : 'status ' & arguments.response.status#). Retrying with a growing delay." )
 		}
 		return failed()
@@ -242,6 +267,14 @@ class {
 			}
 		} catch ( any e ) {
 		}
+	}
+
+	private array function tags() {
+		var configured = variables.settings.tags ?: []
+		if ( isArray( configured ) ) {
+			return configured
+		}
+		return isSimpleValue( configured ) ? listToArray( toString( configured ) ) : []
 	}
 
 	private struct function jvm() {

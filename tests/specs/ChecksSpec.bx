@@ -7,7 +7,10 @@ class extends="testbox.system.BaseSpec" {
 			diskPaths          : [],
 			diskDegradedPct    : 10,
 			diskDownPct        : 3,
-			checkTimeoutMs     : 5000
+			checkTimeoutMs     : 5000,
+			errorDetail        : "redacted",
+			redactKeys         : [ "password", "token" ],
+			redactPatterns     : []
 		}
 		settings.append( arguments.overrides, true )
 		variables.checks = new bxModules.bxMonitor.models.Checks( settings )
@@ -80,6 +83,25 @@ class extends="testbox.system.BaseSpec" {
 				expect( second.status ).toBe( "down" )
 				expect( second.detail ).toBe( "previous run is still going" )
 				expect( runs.get() ).toBe( 1 )
+			} )
+
+			it( "redacts the message of a check that throws", () => {
+				make().register( "db", () => { throw( message = "Access denied jdbc:mysql://root:hunter2@db/app?user=root&password=hunter2" ) } )
+				var detail = variables.checks.run()[ 1 ].detail
+				expect( detail ).notToInclude( "hunter2" )
+				expect( detail ).toInclude( "Access denied" )
+			} )
+
+			it( "redacts a detail a check returns", () => {
+				make().register( "api", () => { return { status: "degraded", detail: "retrying with token=abc123" } } )
+				expect( variables.checks.run()[ 1 ].detail ).toBe( "retrying with token=[redacted]" )
+			} )
+
+			it( "sends no exception text from a failing check when errorDetail is none", () => {
+				make( { errorDetail: "none" } ).register( "db", () => { throw( message = "Access denied for root with hunter2" ) } )
+				var result = variables.checks.run()[ 1 ]
+				expect( result.status ).toBe( "down" )
+				expect( result.detail ).toBe( "check failed" )
 			} )
 
 			it( "a check returning a string is down", () => {

@@ -1,16 +1,17 @@
 /**
  * Reports an exception you caught yourself with the next heartbeat. It is
- * redacted like any other error. Does nothing when bx-monitor is disabled.
+ * redacted like any other error. Does nothing when bx-monitor is disabled, and
+ * never throws: a context that isn't a struct is kept as { value: ... }.
  *
  *   try { syncFeeds() } catch ( any e ) { monitorCaptureException( e, { job: "syncFeeds" } ) }
  */
 @BoxBIF
 class {
 
-	function invoke( any exception, struct context = {} ) {
+	function invoke( any exception, any context ) {
 		try {
 			if ( server.keyExists( "bxMonitorAgent" ) ) {
-				server.bxMonitorAgent.captureError( arguments.exception ?: javacast( "null", "" ), arguments.context )
+				server.bxMonitorAgent.captureError( arguments.exception ?: javacast( "null", "" ), arguments.context ?: {} )
 			}
 		} catch ( any e ) {
 		}

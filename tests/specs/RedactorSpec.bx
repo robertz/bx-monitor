@@ -56,6 +56,36 @@ class extends="testbox.system.BaseSpec" {
 					expect( out.ok ).toBeTrue()
 				} )
 
+				it( "matches keys whatever their hyphens and underscores", () => {
+					var out = make().redactValue( { "X-Api-Key": "a", "api-key": "b", "API_KEY": "c", "Set-Cookie": "d" } )
+					expect( out[ "X-Api-Key" ] ).toBe( "[redacted]" )
+					expect( out[ "api-key" ] ).toBe( "[redacted]" )
+					expect( out[ "API_KEY" ] ).toBe( "[redacted]" )
+					expect( out[ "Set-Cookie" ] ).toBe( "[redacted]" )
+				} )
+
+				it( "stops walking a huge array", () => {
+					var rows = []
+					for ( var i = 1; i <= 20000; i++ ) {
+						rows.append( "row #i#" )
+					}
+					var started = getTickCount()
+					var out = make().redactValue( { rows: rows } )
+					expect( getTickCount() - started ).toBeLT( 1000 )
+					expect( out.rows.len() ).toBeLTE( 501 )
+					expect( out.rows.last() ).toBe( "[truncated]" )
+				} )
+
+				it( "stops walking a huge struct", () => {
+					var wide = {}
+					for ( var i = 1; i <= 20000; i++ ) {
+						wide[ "k#i#" ] = i
+					}
+					var out = make().redactValue( wide )
+					expect( out.count() ).toBeLTE( 501 )
+					expect( out.keyExists( "[truncated]" ) ).toBeTrue()
+				} )
+
 				it( "stops at depth 6", () => {
 					var deep = { l1: { l2: { l3: { l4: { l5: { l6: { l7: { l8: "bottom" } } } } } } } }
 					var json = jsonSerialize( make().redactValue( deep ) )
@@ -106,6 +136,38 @@ class extends="testbox.system.BaseSpec" {
 					var out = make().redactString( '{"user":"bob","password":"hunter2"}' )
 					expect( out ).notToInclude( "hunter2" )
 					expect( out ).toInclude( "bob" )
+				} )
+
+				it( "redacts hyphenated spellings of a key in text", () => {
+					expect( make().redactString( "X-Api-Key: abc123secret" ) ).notToInclude( "abc123secret" )
+					expect( make().redactString( "api-key=abc123secret&x" ) ).notToInclude( "abc123secret" )
+				} )
+
+				it( "redacts credentials inside URLs", () => {
+					var jdbc = make().redactString( "Access denied for jdbc:mysql://admin:hunter2@db:3306/app" )
+					expect( jdbc ).notToInclude( "hunter2" )
+					expect( jdbc ).toInclude( "db:3306/app" )
+					expect( make().redactString( "redis://:hunter2@cache:6379" ) ).notToInclude( "hunter2" )
+					expect( make().redactString( "https://user:hunter2@host/path" ) ).toBe( "https://[redacted]@host/path" )
+				} )
+
+				it( "redacts a whole Cookie header, not just its first value", () => {
+					var out = make().redactString( "Cookie: JSESSIONID=abc123; auth=hunter2; theme=dark" )
+					expect( out ).notToInclude( "abc123" )
+					expect( out ).notToInclude( "hunter2" )
+				} )
+
+				it( "redacts JSON that was escaped into a string", () => {
+					expect( make().redactString( '{\"user\":\"bob\",\"password\":\"hunter2\"}' ) ).notToInclude( "hunter2" )
+				} )
+
+				it( "cuts a huge string before matching, so it stays fast", () => {
+					var huge = repeatString( "password=hunter2&a=b ", 100000 )
+					var started = getTickCount()
+					var out = make().redactString( huge )
+					expect( getTickCount() - started ).toBeLT( 500 )
+					expect( len( out ) ).toBeLTE( 8000 )
+					expect( out ).notToInclude( "hunter2" )
 				} )
 
 				it( "leaves ordinary text alone", () => {

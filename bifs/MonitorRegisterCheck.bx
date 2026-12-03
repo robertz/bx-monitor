@@ -9,9 +9,9 @@
 @BoxBIF
 class {
 
-	function invoke( required string name, required function check ) {
+	function invoke( any name, any check ) {
 		try {
-			if ( server.keyExists( "bxMonitorAgent" ) ) {
+			if ( server.keyExists( "bxMonitorAgent" ) && !isNull( arguments.name ) && !isNull( arguments.check ) ) {
 				server.bxMonitorAgent.registerCheck( arguments.name, arguments.check )
 			}
 		} catch ( any e ) {

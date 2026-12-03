@@ -39,6 +39,15 @@ class extends="testbox.system.BaseSpec" {
 				}
 			} )
 
+			it( "the BIFs never throw, whatever they are given", () => {
+				monitorCaptureException( { message: "x" }, "not a struct" )
+				monitorCaptureException( { message: "x" }, [ 1 ] )
+				monitorCaptureException()
+				monitorRegisterCheck( "x" )
+				monitorRegisterCheck( "x", "not a function" )
+				monitorRegisterCheck()
+			} )
+
 			it( "the BIFs reach the running agent", () => {
 				var stub = new tests.helpers.StubCollector()
 				var folder = getTempDirectory() & "bx-monitor-spec-" & createUUID()
