@@ -1,0 +1,155 @@
+class extends="testbox.system.BaseSpec" {
+
+	function make( struct overrides = {} ) {
+		var settings = {
+			datasources        : [],
+			datasourceCheckSql : "SELECT 1",
+			diskPaths          : [],
+			diskDegradedPct    : 10,
+			diskDownPct        : 3,
+			checkTimeoutMs     : 5000
+		}
+		settings.append( arguments.overrides, true )
+		variables.checks = new bxModules.bxMonitor.models.Checks( settings )
+		return variables.checks
+	}
+
+	function run() {
+
+		describe( "Checks", () => {
+
+			afterEach( () => {
+				if ( !isNull( variables.checks ) ) {
+					variables.checks.shutdown()
+				}
+			} )
+
+			it( "runs no checks by default and the worst status is ok", () => {
+				var results = make().run()
+				expect( results ).toBeEmpty()
+				expect( variables.checks.worst( results ) ).toBe( "ok" )
+			} )
+
+			it( "reports a custom check's status, detail and latency", () => {
+				make().register( "queue", () => {
+					sleep( 20 )
+					return { status: "degraded", detail: "12 waiting" }
+				} )
+				var result = variables.checks.run()[ 1 ]
+				expect( result.name ).toBe( "queue" )
+				expect( result.status ).toBe( "degraded" )
+				expect( result.detail ).toBe( "12 waiting" )
+				expect( result.latencyMs ).toBeGTE( 15 )
+			} )
+
+			it( "accepts a result without a detail", () => {
+				make().register( "plain", () => { return { status: "ok" } } )
+				var result = variables.checks.run()[ 1 ]
+				expect( result.status ).toBe( "ok" )
+				expect( result.detail ).toBe( "" )
+			} )
+
+			it( "a check that throws is down with the message", () => {
+				make().register( "broken", () => { throw( message = "cache unreachable" ) } )
+				var result = variables.checks.run()[ 1 ]
+				expect( result.status ).toBe( "down" )
+				expect( result.detail ).toInclude( "cache unreachable" )
+			} )
+
+			it( "a check that outlives checkTimeoutMs is down", () => {
+				make( { checkTimeoutMs: 100 } ).register( "slow", () => {
+					sleep( 2000 )
+					return { status: "ok", detail: "" }
+				} )
+				var started = getTickCount()
+				var result = variables.checks.run()[ 1 ]
+				expect( getTickCount() - started ).toBeLT( 1000 )
+				expect( result.status ).toBe( "down" )
+				expect( result.detail ).toInclude( "timed out" )
+			} )
+
+			it( "does not start a check again while its last run is still going", () => {
+				var runs = createObject( "java", "java.util.concurrent.atomic.AtomicInteger" ).init()
+				make( { checkTimeoutMs: 100 } ).register( "hung", () => {
+					runs.incrementAndGet()
+					sleep( 1500 )
+					return { status: "ok" }
+				} )
+				variables.checks.run()
+				var second = variables.checks.run()[ 1 ]
+				expect( second.status ).toBe( "down" )
+				expect( second.detail ).toBe( "previous run is still going" )
+				expect( runs.get() ).toBe( 1 )
+			} )
+
+			it( "a check returning a string is down", () => {
+				make().register( "text", () => "fine" )
+				var result = variables.checks.run()[ 1 ]
+				expect( result.status ).toBe( "down" )
+				expect( result.detail ).toBe( "check returned an invalid result" )
+			} )
+
+			it( "a check returning an unknown status is down", () => {
+				make().register( "odd", () => { return { status: "great" } } )
+				expect( variables.checks.run()[ 1 ].status ).toBe( "down" )
+			} )
+
+			it( "registering the same name again replaces the check", () => {
+				make().register( "same", () => { return { status: "down", detail: "old" } } )
+				variables.checks.register( "same", () => { return { status: "ok", detail: "new" } } )
+				var results = variables.checks.run()
+				expect( results.len() ).toBe( 1 )
+				expect( results[ 1 ].detail ).toBe( "new" )
+			} )
+
+			it( "cuts a long detail at 500 characters", () => {
+				make().register( "chatty", () => { return { status: "ok", detail: repeatString( "x", 900 ) } } )
+				expect( len( variables.checks.run()[ 1 ].detail ) ).toBe( 500 )
+			} )
+
+			it( "disk check is ok for the temp directory", () => {
+				var result = make( { diskPaths: [ getTempDirectory() ], diskDegradedPct: 0, diskDownPct: 0 } ).run()[ 1 ]
+				expect( result.name ).toBe( "disk:" & getTempDirectory() )
+				expect( result.status ).toBe( "ok" )
+				expect( result.detail ).toMatch( "^\d+% free$" )
+			} )
+
+			it( "disk check is down for a missing path", () => {
+				var result = make( { diskPaths: [ "/no/such/path/here" ] } ).run()[ 1 ]
+				expect( result.status ).toBe( "down" )
+			} )
+
+			it( "disk check is degraded below diskDegradedPct", () => {
+				expect( make( { diskPaths: [ getTempDirectory() ], diskDegradedPct: 101, diskDownPct: 0 } ).run()[ 1 ].status ).toBe( "degraded" )
+			} )
+
+			it( "disk check is down below diskDownPct", () => {
+				expect( make( { diskPaths: [ getTempDirectory() ], diskDegradedPct: 101, diskDownPct: 101 } ).run()[ 1 ].status ).toBe( "down" )
+			} )
+
+			it( "an unknown datasource is down, not an exception", () => {
+				var result = make( { datasources: [ "noSuchDatasource" ] } ).run()[ 1 ]
+				expect( result.name ).toBe( "datasource:noSuchDatasource" )
+				expect( result.status ).toBe( "down" )
+				expect( len( result.detail ) ).toBeGT( 0 )
+			} )
+
+			it( "lists built-in checks before custom ones", () => {
+				make( { diskPaths: [ getTempDirectory() ] } ).register( "custom", () => { return { status: "ok" } } )
+				var names = variables.checks.run().map( ( result ) => result.name )
+				expect( names[ 1 ] ).toInclude( "disk:" )
+				expect( names[ 2 ] ).toBe( "custom" )
+			} )
+
+			it( "worst picks down over degraded over ok", () => {
+				var checks = make()
+				expect( checks.worst( [ { status: "ok" }, { status: "degraded" } ] ) ).toBe( "degraded" )
+				expect( checks.worst( [ { status: "degraded" }, { status: "down" }, { status: "ok" } ] ) ).toBe( "down" )
+				expect( checks.worst( [ { status: "ok" } ] ) ).toBe( "ok" )
+			} )
+
+		} )
+
+	}
+
+}

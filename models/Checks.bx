@@ -1,0 +1,143 @@
+/**
+ * Health checks run before each heartbeat: one per configured datasource and
+ * disk path, plus any registered with monitorRegisterCheck(). Each runs on
+ * its own thread with a timeout, so a hung check can't hold up the heartbeat.
+ */
+class {
+
+	static {
+		STATUSES   = [ "ok", "degraded", "down" ]
+		MAX_DETAIL = 500
+	}
+
+	function init( required struct settings ) {
+		variables.settings = arguments.settings
+		variables.timeoutMs = max( 1, val( arguments.settings.checkTimeoutMs ?: 5000 ) )
+		variables.custom = createObject( "java", "java.util.concurrent.ConcurrentHashMap" ).init()
+		variables.inFlight = createObject( "java", "java.util.concurrent.ConcurrentHashMap" ).init()
+		variables.poolName = "bx-monitor-checks-" & createUUID()
+		variables.executor = javacast( "null", "" )
+		return this
+	}
+
+	/** check: a function returning { status: "ok" | "degraded" | "down", detail: "" } */
+	void function register( required string name, required function check ) {
+		variables.custom.put( arguments.name, arguments.check )
+	}
+
+	/** [ { name, status, latencyMs, detail } ], built-in checks first */
+	array function run() {
+		var results = []
+		try {
+			var sql = variables.settings.datasourceCheckSql ?: "SELECT 1"
+			for ( var datasourceName in variables.settings.datasources ?: [] ) {
+				results.append( runOne( "datasource:#datasourceName#", datasourceCheck( datasourceName, sql ) ) )
+			}
+			for ( var diskPath in variables.settings.diskPaths ?: [] ) {
+				results.append( runOne( "disk:#diskPath#", diskCheck( diskPath ) ) )
+			}
+			var names = variables.custom.keySet().toArray()
+			arraySort( names, "textnocase" )
+			for ( var name in names ) {
+				results.append( runOne( name, variables.custom.get( name ) ) )
+			}
+		} catch ( any e ) {
+			results.append( { name: "bx-monitor:checks", status: "down", latencyMs: 0, detail: clip( e.message ) } )
+		}
+		return results
+	}
+
+	string function worst( required array results ) {
+		var worstIndex = 1
+		for ( var result in arguments.results ) {
+			worstIndex = max( worstIndex, static.STATUSES.findNoCase( result.status ?: "down" ) ?: 3 )
+		}
+		return static.STATUSES[ worstIndex ]
+	}
+
+	void function shutdown() {
+		try {
+			if ( !isNull( variables.executor ) ) {
+				executorShutdown( variables.poolName )
+				variables.executor = javacast( "null", "" )
+			}
+		} catch ( any e ) {
+		}
+	}
+
+	private struct function runOne( required string name, required function check ) {
+		var started = getTickCount()
+		var result = { name: arguments.name, status: "down", latencyMs: 0, detail: "" }
+		var previous = variables.inFlight.get( arguments.name )
+		if ( !isNull( previous ) && !previous.isDone() ) {
+			result.detail = "previous run is still going"
+			return result
+		}
+		try {
+			var check = arguments.check
+			var future = runAsync( () => {
+				try {
+					return { ok: true, value: check() }
+				} catch ( any e ) {
+					return { ok: false, message: e.message }
+				}
+			}, pool() )
+			variables.inFlight.put( arguments.name, future )
+			var outcome = future.get( javacast( "long", variables.timeoutMs ), createObject( "java", "java.util.concurrent.TimeUnit" ).MILLISECONDS )
+			if ( !outcome.ok ) {
+				result.detail = clip( outcome.message )
+			} else if ( isNull( outcome.value ) || !isStruct( outcome.value ) || !static.STATUSES.findNoCase( toString( outcome.value.status ?: "" ) ) ) {
+				result.detail = "check returned an invalid result"
+			} else {
+				result.status = lCase( outcome.value.status )
+				result.detail = clip( outcome.value.detail ?: "" )
+			}
+		} catch ( any e ) {
+			if ( ( e.type ?: "" ) contains "TimeoutException" ) {
+				result.detail = "timed out after #variables.timeoutMs# ms"
+			} else {
+				result.detail = clip( e.message )
+			}
+		}
+		result.latencyMs = getTickCount() - started
+		return result
+	}
+
+	private any function pool() {
+		if ( isNull( variables.executor ) ) {
+			variables.executor = executorNew( variables.poolName, "cached" )
+		}
+		return variables.executor
+	}
+
+	private function datasourceCheck( required string datasourceName, required string sql ) {
+		var target = arguments.datasourceName
+		var statement = arguments.sql
+		return () => {
+			queryExecute( statement, [], { datasource: target } )
+			return { status: "ok", detail: "" }
+		}
+	}
+
+	private function diskCheck( required string diskPath ) {
+		var target = arguments.diskPath
+		var degradedBelow = val( variables.settings.diskDegradedPct ?: 10 )
+		var downBelow = val( variables.settings.diskDownPct ?: 3 )
+		return () => {
+			var folder = createObject( "java", "java.io.File" ).init( target )
+			var total = folder.getTotalSpace()
+			if ( !folder.exists() || total <= 0 ) {
+				return { status: "down", detail: "path not found" }
+			}
+			var freePct = folder.getUsableSpace() / total * 100
+			var status = freePct < downBelow ? "down" : ( freePct < degradedBelow ? "degraded" : "ok" )
+			return { status: status, detail: "#int( freePct )#% free" }
+		}
+	}
+
+	private string function clip( any text ) {
+		var value = isNull( arguments.text ) || !isSimpleValue( arguments.text ) ? "" : toString( arguments.text )
+		return len( value ) > static.MAX_DETAIL ? left( value, static.MAX_DETAIL ) : value
+	}
+
+}
