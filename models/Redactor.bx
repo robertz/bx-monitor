@@ -1,0 +1,152 @@
+/**
+ * Removes secrets from everything that leaves the server in an error report.
+ * Struct keys are matched against redactKeys (case-insensitive, substring);
+ * strings lose query-string values, key=value / key: value pairs for the same
+ * keys, Bearer tokens, and anything matching redactPatterns.
+ */
+class {
+
+	static {
+		PLACEHOLDER = "[redacted]"
+		TRUNCATED   = "[truncated]"
+		MAX_DEPTH   = 6
+		MAX_NODES   = 500
+		MAX_STRING  = 8000
+	}
+
+	function init( required struct settings ) {
+		variables.mode = lCase( arguments.settings.errorDetail ?: "redacted" )
+		if ( !listFind( "full,redacted,none", variables.mode ) ) {
+			variables.mode = "redacted"
+		}
+		variables.keys = ( arguments.settings.redactKeys ?: [] )
+			.filter( ( key ) => isSimpleValue( key ) && len( trim( key ) ) )
+			.map( ( key ) => lCase( trim( key ) ) )
+
+		var Pattern = createObject( "java", "java.util.regex.Pattern" )
+		variables.queryPattern = Pattern.compile( "([?&][^=&\s##]+)=[^&\s##""']*" )
+		variables.bearerPattern = Pattern.compile( "(?i)\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}" )
+		variables.keyPattern = javacast( "null", "" )
+		if ( variables.keys.len() ) {
+			var alternatives = variables.keys.map( ( key ) => Pattern.quote( key ) ).toList( "|" )
+			variables.keyPattern = Pattern.compile(
+				"(?i)((?:#alternatives#)[""']?\s*[=:]\s*)(?:(?:Bearer|Basic)\s+)?(?:""[^""]*""|'[^']*'|[^\s&,;""']+)"
+			)
+		}
+		variables.customPatterns = []
+		for ( var source in arguments.settings.redactPatterns ?: [] ) {
+			try {
+				variables.customPatterns.append( Pattern.compile( source ) )
+			} catch ( any e ) {
+			}
+		}
+		return this
+	}
+
+	string function redactString( required string input ) {
+		var out = arguments.input
+		out = variables.queryPattern.matcher( out ).replaceAll( "$1=#static.PLACEHOLDER#" )
+		if ( !isNull( variables.keyPattern ) ) {
+			out = variables.keyPattern.matcher( out ).replaceAll( "$1#static.PLACEHOLDER#" )
+		}
+		out = variables.bearerPattern.matcher( out ).replaceAll( "$1 #static.PLACEHOLDER#" )
+		for ( var pattern in variables.customPatterns ) {
+			out = pattern.matcher( out ).replaceAll( static.PLACEHOLDER )
+		}
+		return len( out ) > static.MAX_STRING ? left( out, static.MAX_STRING ) : out
+	}
+
+	any function redactValue( any value, numeric depth = 0, struct budget = { nodes: 0 } ) {
+		if ( isNull( arguments.value ) ) {
+			return ""
+		}
+		arguments.budget.nodes++
+		if ( isArray( arguments.value ) || ( isStruct( arguments.value ) && !isObject( arguments.value ) ) ) {
+			if ( arguments.depth >= static.MAX_DEPTH || arguments.budget.nodes > static.MAX_NODES ) {
+				return static.TRUNCATED
+			}
+			return isArray( arguments.value )
+				? redactArray( arguments.value, arguments.depth, arguments.budget )
+				: redactStruct( arguments.value, arguments.depth, arguments.budget )
+		}
+		if ( isSimpleValue( arguments.value ) ) {
+			if ( isNumeric( arguments.value ) || isBoolean( arguments.value ) ) {
+				return arguments.value
+			}
+			return redactString( toString( arguments.value ) )
+		}
+		return describe( arguments.value )
+	}
+
+	/** err and the result: { message, detail, stackTrace, context } */
+	struct function redactError( required struct err ) {
+		var given = {
+			message    : toText( arguments.err.message ?: "" ),
+			detail     : toText( arguments.err.detail ?: "" ),
+			stackTrace : toText( arguments.err.stackTrace ?: "" ),
+			context    : arguments.err.context ?: {}
+		}
+		if ( variables.mode == "none" ) {
+			return { message: "", detail: "", stackTrace: "", context: {} }
+		}
+		if ( variables.mode == "full" ) {
+			return given
+		}
+		var context = redactValue( given.context )
+		return {
+			message    : redactString( given.message ),
+			detail     : redactString( given.detail ),
+			stackTrace : redactString( given.stackTrace ),
+			context    : isStruct( context ) ? context : { value: context }
+		}
+	}
+
+	private boolean function isSensitiveKey( required string key ) {
+		var lowered = lCase( arguments.key )
+		for ( var candidate in variables.keys ) {
+			if ( find( candidate, lowered ) ) {
+				return true
+			}
+		}
+		return false
+	}
+
+	private struct function redactStruct( required struct value, required numeric depth, required struct budget ) {
+		var out = {}
+		for ( var key in arguments.value.keyArray() ) {
+			if ( isSensitiveKey( toString( key ) ) ) {
+				out[ key ] = static.PLACEHOLDER
+			} else {
+				out[ key ] = redactValue( arguments.value[ key ] ?: javacast( "null", "" ), arguments.depth + 1, arguments.budget )
+			}
+		}
+		return out
+	}
+
+	private array function redactArray( required array value, required numeric depth, required struct budget ) {
+		var out = []
+		for ( var i = 1; i <= arguments.value.len(); i++ ) {
+			out.append( redactValue( arguments.value[ i ] ?: javacast( "null", "" ), arguments.depth + 1, arguments.budget ) )
+		}
+		return out
+	}
+
+	private string function describe( required any value ) {
+		try {
+			if ( isDate( arguments.value ) ) {
+				return toString( arguments.value )
+			}
+			return "[" & arguments.value.getClass().getName() & "]"
+		} catch ( any e ) {
+			return "[object]"
+		}
+	}
+
+	private string function toText( any value ) {
+		if ( isNull( arguments.value ) ) {
+			return ""
+		}
+		return isSimpleValue( arguments.value ) ? toString( arguments.value ) : ""
+	}
+
+}

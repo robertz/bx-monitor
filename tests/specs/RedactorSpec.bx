@@ -1,0 +1,187 @@
+class extends="testbox.system.BaseSpec" {
+
+	function make( struct overrides = {} ) {
+		var settings = {
+			errorDetail    : "redacted",
+			redactKeys     : [ "password", "passwd", "secret", "token", "apikey", "api_key", "authorization", "cookie", "session", "ssn" ],
+			redactPatterns : []
+		}
+		settings.append( arguments.overrides, true )
+		return new bxModules.bxMonitor.models.Redactor( settings )
+	}
+
+	function run() {
+
+		describe( "Redactor", () => {
+
+			describe( "structs and arrays", () => {
+
+				it( "redacts struct keys case-insensitively and by substring", () => {
+					var out = make().redactValue( { Password: "a", dbPassword: "b", API_KEY: "c", name: "ok" } )
+					expect( out.Password ).toBe( "[redacted]" )
+					expect( out.dbPassword ).toBe( "[redacted]" )
+					expect( out.API_KEY ).toBe( "[redacted]" )
+					expect( out.name ).toBe( "ok" )
+				} )
+
+				it( "walks nested structs and arrays", () => {
+					var out = make().redactValue( { user: { token: "t", roles: [ { secret: "s", id: 1 } ] } } )
+					expect( out.user.token ).toBe( "[redacted]" )
+					expect( out.user.roles[ 1 ].secret ).toBe( "[redacted]" )
+					expect( out.user.roles[ 1 ].id ).toBe( 1 )
+				} )
+
+				it( "redacts a matching key whatever its value is", () => {
+					var out = make().redactValue( { session: { id: 1, user: "bob" }, cookie: [ "a", "b" ] } )
+					expect( out.session ).toBe( "[redacted]" )
+					expect( out.cookie ).toBe( "[redacted]" )
+				} )
+
+				it( "redacts strings inside structs and arrays", () => {
+					var out = make().redactValue( { note: "password=hunter2", list: [ "token=abc" ] } )
+					expect( out.note ).toBe( "password=[redacted]" )
+					expect( out.list[ 1 ] ).toBe( "token=[redacted]" )
+				} )
+
+				it( "does not modify the value it was given", () => {
+					var given = { password: "a", nested: { token: "t" } }
+					make().redactValue( given )
+					expect( given.password ).toBe( "a" )
+					expect( given.nested.token ).toBe( "t" )
+				} )
+
+				it( "leaves numbers and booleans alone", () => {
+					var out = make().redactValue( { count: 3, ok: true } )
+					expect( out.count ).toBe( 3 )
+					expect( out.ok ).toBeTrue()
+				} )
+
+				it( "stops at depth 6", () => {
+					var deep = { l1: { l2: { l3: { l4: { l5: { l6: { l7: { l8: "bottom" } } } } } } } }
+					var json = jsonSerialize( make().redactValue( deep ) )
+					expect( json ).toInclude( "[truncated]" )
+					expect( json ).notToInclude( "bottom" )
+				} )
+
+				it( "survives a circular struct", () => {
+					var loop = { name: "a" }
+					loop.self = loop
+					var out = make().redactValue( loop )
+					expect( out.name ).toBe( "a" )
+				} )
+
+				it( "turns objects it can't walk into a class name instead of failing", () => {
+					var out = make().redactValue( { thing: createObject( "java", "java.lang.Object" ).init() } )
+					expect( out.thing ).toInclude( "java.lang.Object" )
+				} )
+
+			} )
+
+			describe( "strings", () => {
+
+				it( "strips query-string values", () => {
+					expect( make().redactString( "GET https://x.test/a?id=42&q=hello failed" ) )
+						.toBe( "GET https://x.test/a?id=[redacted]&q=[redacted] failed" )
+				} )
+
+				it( "redacts key=value in free text", () => {
+					expect( make().redactString( "login failed password=hunter2 for bob" ) ).toBe( "login failed password=[redacted] for bob" )
+				} )
+
+				it( "redacts key: value in free text", () => {
+					expect( make().redactString( "secret: abc123 was rejected" ) ).toBe( "secret: [redacted] was rejected" )
+				} )
+
+				it( "redacts an Authorization header with its scheme", () => {
+					var out = make().redactString( "Authorization: Bearer abc.def-123" )
+					expect( out ).notToInclude( "abc.def-123" )
+					expect( out ).toInclude( "[redacted]" )
+				} )
+
+				it( "redacts a bare Bearer token", () => {
+					expect( make().redactString( "sent Bearer abc.def-123 upstream" ) ).toBe( "sent Bearer [redacted] upstream" )
+				} )
+
+				it( "redacts quoted JSON values of sensitive keys", () => {
+					var out = make().redactString( '{"user":"bob","password":"hunter2"}' )
+					expect( out ).notToInclude( "hunter2" )
+					expect( out ).toInclude( "bob" )
+				} )
+
+				it( "leaves ordinary text alone", () => {
+					expect( make().redactString( "Variable [foo] is undefined at line 12: check it" ) ).toBe( "Variable [foo] is undefined at line 12: check it" )
+				} )
+
+				it( "applies redactPatterns", () => {
+					var custom = make( { redactKeys: [], redactPatterns: [ "\d{3}-\d{2}-\d{4}" ] } )
+					expect( custom.redactString( "ssn 123-45-6789 on file" ) ).toBe( "ssn [redacted] on file" )
+				} )
+
+				it( "skips an invalid redactPattern instead of throwing", () => {
+					var custom = make( { redactPatterns: [ "(", "b" ] } )
+					expect( custom.redactString( "abc" ) ).toBe( "a[redacted]c" )
+				} )
+
+				it( "copes with redactKeys that hold regex characters", () => {
+					var custom = make( { redactKeys: [ "x.y(z" ] } )
+					expect( custom.redactString( "x.y(z=1 and xqy=2" ) ).toBe( "x.y(z=[redacted] and xqy=2" )
+				} )
+
+				it( "cuts strings at 8000 characters", () => {
+					expect( len( make().redactString( repeatString( "x", 9000 ) ) ) ).toBe( 8000 )
+				} )
+
+			} )
+
+			describe( "errors", () => {
+
+				var sample = {
+					message    : "bad login token=abc",
+					detail     : "GET /a?email=bob@x.test",
+					stackTrace : "at app.Login.run(Login.bx:3) password=hunter2",
+					context    : { route: "GET /a", password: "p" }
+				}
+
+				it( "errorDetail redacted", () => {
+					var out = make().redactError( sample )
+					expect( out.message ).toBe( "bad login token=[redacted]" )
+					expect( out.detail ).toBe( "GET /a?email=[redacted]" )
+					expect( out.stackTrace ).notToInclude( "hunter2" )
+					expect( out.context.route ).toBe( "GET /a" )
+					expect( out.context.password ).toBe( "[redacted]" )
+				} )
+
+				it( "errorDetail full leaves everything as given", () => {
+					var out = make( { errorDetail: "full" } ).redactError( sample )
+					expect( out.message ).toBe( sample.message )
+					expect( out.detail ).toBe( sample.detail )
+					expect( out.stackTrace ).toBe( sample.stackTrace )
+					expect( out.context.password ).toBe( "p" )
+				} )
+
+				it( "errorDetail none blanks message, detail, stackTrace and empties context", () => {
+					var out = make( { errorDetail: "none" } ).redactError( sample )
+					expect( out.message ).toBe( "" )
+					expect( out.detail ).toBe( "" )
+					expect( out.stackTrace ).toBe( "" )
+					expect( out.context ).toBeEmpty()
+				} )
+
+				it( "treats an unknown errorDetail as redacted", () => {
+					var out = make( { errorDetail: "verbose" } ).redactError( sample )
+					expect( out.message ).toBe( "bad login token=[redacted]" )
+				} )
+
+				it( "fills in missing keys", () => {
+					var out = make().redactError( {} )
+					expect( out.message ).toBe( "" )
+					expect( out.context ).toBeEmpty()
+				} )
+
+			} )
+
+		} )
+
+	}
+
+}
