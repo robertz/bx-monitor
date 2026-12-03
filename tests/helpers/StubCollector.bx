@@ -1,0 +1,89 @@
+/**
+ * A collector on a random local port for the specs. It records every request
+ * and answers the three endpoints the way a real collector would unless told
+ * otherwise:
+ *
+ *   stub = new tests.helpers.StubCollector()
+ *   stub.respond( "/api/v1/heartbeat", [ { status: 409 }, { status: 204 } ] )   // one per request, the last repeats
+ *   stub.received( "/api/v1/heartbeat" )   // [ { path, headers, body } ], body parsed from JSON
+ *   stub.stop()
+ */
+class {
+
+	function init() {
+		variables.answers = createObject( "java", "java.util.concurrent.ConcurrentHashMap" ).init()
+		variables.seen = createObject( "java", "java.util.concurrent.CopyOnWriteArrayList" ).init()
+		variables.pool = createObject( "java", "java.util.concurrent.Executors" ).newCachedThreadPool()
+		variables.httpServer = createObject( "java", "com.sun.net.httpserver.HttpServer" )
+			.create( createObject( "java", "java.net.InetSocketAddress" ).init( "127.0.0.1", 0 ), 0 )
+		variables.httpServer.setExecutor( variables.pool )
+		respond( "/api/v1/register", { status: 200, body: '{"serverId":"stub","heartbeatIntervalSec":30}' } )
+		respond( "/api/v1/heartbeat", { status: 204 } )
+		respond( "/api/v1/deregister", { status: 204 } )
+		var answers = variables.answers
+		var seen = variables.seen
+		variables.httpServer.createContext( "/", ( exchange ) => {
+			try {
+				var path = exchange.getRequestURI().getPath()
+				var headers = {}
+				for ( var name in exchange.getRequestHeaders().keySet() ) {
+					headers[ name ] = exchange.getRequestHeaders().getFirst( name )
+				}
+				var sent = createObject( "java", "java.lang.String" ).init( exchange.getRequestBody().readAllBytes(), "UTF-8" )
+				seen.add( { path: path, headers: headers, body: isJSON( sent ) ? jsonDeserialize( sent ) : sent } )
+				var answer = { status: 404 }
+				var queue = answers.get( path )
+				if ( !isNull( queue ) ) {
+					answer = queue.size() > 1 ? queue.poll() : queue.peek()
+				}
+				if ( ( answer.delayMs ?: 0 ) > 0 ) {
+					sleep( answer.delayMs )
+				}
+				var body = toString( answer.body ?: "" ).getBytes( "UTF-8" )
+				if ( arrayLen( body ) == 0 ) {
+					exchange.sendResponseHeaders( answer.status, javacast( "long", -1 ) )
+				} else {
+					exchange.getResponseHeaders().set( "Content-Type", "application/json" )
+					exchange.sendResponseHeaders( answer.status, javacast( "long", arrayLen( body ) ) )
+					exchange.getResponseBody().write( body )
+				}
+			} catch ( any e ) {
+				// the client gave up, as the timeout specs make it
+			} finally {
+				exchange.close()
+			}
+		} )
+		variables.httpServer.start()
+		return this
+	}
+
+	function respond( required string path, required any answer ) {
+		var queue = createObject( "java", "java.util.concurrent.ConcurrentLinkedQueue" ).init()
+		for ( var one in isArray( arguments.answer ) ? arguments.answer : [ arguments.answer ] ) {
+			queue.add( one )
+		}
+		variables.answers.put( arguments.path, queue )
+		return this
+	}
+
+	string function baseUrl() {
+		return "http://127.0.0.1:#variables.httpServer.getAddress().getPort()#"
+	}
+
+	array function received( string path = "" ) {
+		var wanted = arguments.path
+		var all = []
+		for ( var hit in variables.seen ) {
+			if ( !len( wanted ) || hit.path == wanted ) {
+				all.append( hit )
+			}
+		}
+		return all
+	}
+
+	void function stop() {
+		variables.httpServer.stop( 0 )
+		variables.pool.shutdownNow()
+	}
+
+}

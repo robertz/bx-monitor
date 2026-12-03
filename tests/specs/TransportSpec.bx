@@ -1,0 +1,85 @@
+class extends="testbox.system.BaseSpec" {
+
+	function transport( required string collectorUrl, numeric timeoutMs = 2000 ) {
+		return new bxModules.bxMonitor.models.Transport( { collectorUrl: arguments.collectorUrl, apiKey: "k", timeoutMs: arguments.timeoutMs } )
+	}
+
+	function run() {
+
+		describe( "Transport", () => {
+
+			beforeEach( () => {
+				variables.stub = new tests.helpers.StubCollector()
+			} )
+
+			afterEach( () => {
+				variables.stub.stop()
+			} )
+
+			it( "posts JSON with the bearer key", () => {
+				transport( stub.baseUrl() ).post( "/api/v1/register", { a: 1, nested: { b: [ 1, 2 ] } } )
+				var hit = stub.received( "/api/v1/register" )[ 1 ]
+				expect( hit.headers.Authorization ).toBe( "Bearer k" )
+				expect( hit.headers[ "Content-type" ] ).toInclude( "application/json" )
+				expect( hit.body.a ).toBe( 1 )
+				expect( hit.body.nested.b ).toBe( [ 1, 2 ] )
+			} )
+
+			it( "returns the status and body", () => {
+				var answer = transport( stub.baseUrl() ).post( "/api/v1/register", {} )
+				expect( answer.status ).toBe( 200 )
+				expect( jsonDeserialize( answer.body ).serverId ).toBe( "stub" )
+				expect( answer.error ).toBe( "" )
+			} )
+
+			it( "returns an empty body for 204", () => {
+				var answer = transport( stub.baseUrl() ).post( "/api/v1/heartbeat", {} )
+				expect( answer.status ).toBe( 204 )
+				expect( answer.body ).toBe( "" )
+			} )
+
+			it( "joins a collectorUrl that has a trailing slash and a path prefix", () => {
+				stub.respond( "/monitor/api/v1/register", { status: 200, body: "{}" } )
+				var answer = transport( stub.baseUrl() & "/monitor/" ).post( "/api/v1/register", {} )
+				expect( answer.status ).toBe( 200 )
+				expect( stub.received( "/monitor/api/v1/register" ).len() ).toBe( 1 )
+			} )
+
+			it( "returns status 0 when nothing is listening", () => {
+				var answer = transport( "http://127.0.0.1:1" ).post( "/api/v1/register", {} )
+				expect( answer.status ).toBe( 0 )
+				expect( len( answer.error ) ).toBeGT( 0 )
+			} )
+
+			it( "returns status 0 within the timeout when the collector never answers", () => {
+				stub.respond( "/api/v1/heartbeat", { status: 204, delayMs: 3000 } )
+				var started = getTickCount()
+				var answer = transport( stub.baseUrl(), 300 ).post( "/api/v1/heartbeat", {} )
+				expect( answer.status ).toBe( 0 )
+				expect( getTickCount() - started ).toBeLT( 1500 )
+			} )
+
+			it( "honours a per-call timeout", () => {
+				stub.respond( "/api/v1/deregister", { status: 204, delayMs: 3000 } )
+				var started = getTickCount()
+				var answer = transport( stub.baseUrl(), 10000 ).post( "/api/v1/deregister", {}, 300 )
+				expect( answer.status ).toBe( 0 )
+				expect( getTickCount() - started ).toBeLT( 1500 )
+			} )
+
+			it( "returns status 0 for a malformed collectorUrl", () => {
+				expect( transport( "not a url" ).post( "/api/v1/register", {} ).status ).toBe( 0 )
+				expect( transport( "ftp://x.test" ).post( "/api/v1/register", {} ).status ).toBe( 0 )
+				expect( transport( "" ).post( "/api/v1/register", {} ).status ).toBe( 0 )
+			} )
+
+			it( "reads at most 64 KB of a response", () => {
+				stub.respond( "/api/v1/register", { status: 200, body: repeatString( "x", 200000 ) } )
+				expect( len( transport( stub.baseUrl() ).post( "/api/v1/register", {} ).body ) ).toBe( 65536 )
+			} )
+
+		} )
+
+	}
+
+}

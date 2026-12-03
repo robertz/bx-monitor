@@ -1,0 +1,69 @@
+/**
+ * The only place bx-monitor talks to the network: a JSON POST to the
+ * collector with connect and read timeouts. Never throws; a failure is
+ * { status: 0, error }.
+ */
+class {
+
+	static {
+		MAX_RESPONSE_BYTES = 65536
+	}
+
+	function init( required struct settings ) {
+		variables.base = reReplace( trim( toString( arguments.settings.collectorUrl ?: "" ) ), "/+$", "" )
+		variables.apiKey = toString( arguments.settings.apiKey ?: "" )
+		variables.timeoutMs = max( 1, val( arguments.settings.timeoutMs ?: 5000 ) )
+		return this
+	}
+
+	/** { status, body, error } */
+	struct function post( required string path, required struct payload, numeric timeoutMs = variables.timeoutMs ) {
+		var connection = javacast( "null", "" )
+		try {
+			if ( !reFindNoCase( "^https?://[^\s/]+", variables.base ) ) {
+				return { status: 0, body: "", error: "collectorUrl is not an http(s) URL" }
+			}
+			var deadline = getTickCount() + arguments.timeoutMs
+			var body = jsonSerialize( arguments.payload ).getBytes( "UTF-8" )
+			connection = createObject( "java", "java.net.URI" ).create( variables.base & arguments.path ).toURL().openConnection()
+			connection.setConnectTimeout( javacast( "int", arguments.timeoutMs ) )
+			connection.setReadTimeout( javacast( "int", arguments.timeoutMs ) )
+			connection.setInstanceFollowRedirects( false )
+			connection.setUseCaches( false )
+			connection.setRequestMethod( "POST" )
+			connection.setDoOutput( true )
+			connection.setRequestProperty( "Content-Type", "application/json" )
+			connection.setRequestProperty( "Authorization", "Bearer #variables.apiKey#" )
+			connection.setFixedLengthStreamingMode( javacast( "int", arrayLen( body ) ) )
+			connection.getOutputStream().write( body )
+			var status = connection.getResponseCode()
+			return { status: status, body: readBody( connection, status, deadline ), error: "" }
+		} catch ( any e ) {
+			return { status: 0, body: "", error: len( e.message ?: "" ) ? e.message : ( e.type ?: "request failed" ) }
+		} finally {
+			if ( !isNull( connection ) ) {
+				try {
+					connection.disconnect()
+				} catch ( any ignored ) {
+				}
+			}
+		}
+	}
+
+	private string function readBody( required any connection, required numeric status, required numeric deadline ) {
+		var stream = arguments.status >= 400 ? arguments.connection.getErrorStream() : arguments.connection.getInputStream()
+		if ( isNull( stream ) ) {
+			return ""
+		}
+		var collected = createObject( "java", "java.io.ByteArrayOutputStream" ).init()
+		while ( collected.size() < static.MAX_RESPONSE_BYTES && getTickCount() < arguments.deadline ) {
+			var chunk = stream.readNBytes( javacast( "int", min( 8192, static.MAX_RESPONSE_BYTES - collected.size() ) ) )
+			if ( arrayLen( chunk ) == 0 ) {
+				break
+			}
+			collected.write( chunk, 0, arrayLen( chunk ) )
+		}
+		return collected.toString( "UTF-8" )
+	}
+
+}

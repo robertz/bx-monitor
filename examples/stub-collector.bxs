@@ -1,0 +1,44 @@
+/**
+ * A stand-in collector: prints every request bx-monitor sends and answers the
+ * way docs/PROTOCOL.md says a collector does. Use it to see exactly what
+ * leaves your server before pointing the module at anything real.
+ *
+ *   boxlang examples/stub-collector.bxs          (port 8089)
+ *   boxlang examples/stub-collector.bxs 9000 5   (port 9000, ask for a heartbeat every 5 s)
+ *
+ * then set collectorUrl to http://127.0.0.1:8089
+ */
+args = cliGetArgs().positionals.filter( ( value ) => isNumeric( value ) )
+port = args.len() >= 1 ? val( args[ 1 ] ) : 8089
+intervalSec = args.len() >= 2 ? val( args[ 2 ] ) : 30
+
+httpServer = createObject( "java", "com.sun.net.httpserver.HttpServer" )
+	.create( createObject( "java", "java.net.InetSocketAddress" ).init( "127.0.0.1", port ), 0 )
+httpServer.setExecutor( createObject( "java", "java.util.concurrent.Executors" ).newCachedThreadPool() )
+httpServer.createContext( "/", ( exchange ) => {
+	try {
+		var path = exchange.getRequestURI().getPath()
+		var sent = createObject( "java", "java.lang.String" ).init( exchange.getRequestBody().readAllBytes(), "UTF-8" )
+		println( "" )
+		println( "#dateTimeFormat( now(), 'HH:nn:ss' )# #exchange.getRequestMethod()# #path#" )
+		println( isJSON( sent ) ? jsonSerialize( jsonDeserialize( sent ), true ) : sent )
+		if ( path == "/api/v1/register" ) {
+			var body = '{"serverId":"stub","heartbeatIntervalSec":#intervalSec#}'.getBytes( "UTF-8" )
+			exchange.getResponseHeaders().set( "Content-Type", "application/json" )
+			exchange.sendResponseHeaders( 200, javacast( "long", arrayLen( body ) ) )
+			exchange.getResponseBody().write( body )
+		} else {
+			var known = [ "/api/v1/heartbeat", "/api/v1/deregister" ].find( path ) > 0
+			exchange.sendResponseHeaders( known ? 204 : 404, javacast( "long", -1 ) )
+		}
+	} catch ( any e ) {
+		println( "stub collector error: #e.message#" )
+	} finally {
+		exchange.close()
+	}
+} )
+httpServer.start()
+println( "Stub collector listening on http://127.0.0.1:#port# (Ctrl+C to stop)" )
+while ( true ) {
+	sleep( 60000 )
+}
