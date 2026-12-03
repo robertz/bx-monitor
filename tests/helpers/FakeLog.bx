@@ -1,0 +1,33 @@
+/** Counts what is logged at each level: log.count( "error" ), log.lines( "error" ). */
+class {
+
+	function init() {
+		variables.seen = { error: [], warn: [], info: [], debug: [] }
+		return this
+	}
+
+	function error( message ) {
+		variables.seen.error.append( toString( arguments.message ) )
+	}
+
+	function warn( message ) {
+		variables.seen.warn.append( toString( arguments.message ) )
+	}
+
+	function info( message ) {
+		variables.seen.info.append( toString( arguments.message ) )
+	}
+
+	function debug( message ) {
+		variables.seen.debug.append( toString( arguments.message ) )
+	}
+
+	numeric function count( required string level ) {
+		return variables.seen[ arguments.level ].len()
+	}
+
+	array function lines( required string level ) {
+		return variables.seen[ arguments.level ]
+	}
+
+}

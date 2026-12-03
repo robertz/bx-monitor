@@ -1,0 +1,404 @@
+/** The Reporter against a stub collector. cycle() is called directly, so nothing here waits for an interval. */
+class extends="testbox.system.BaseSpec" {
+
+	variables.REGISTER = "/api/v1/register"
+	variables.HEARTBEAT = "/api/v1/heartbeat"
+	variables.DEREGISTER = "/api/v1/deregister"
+
+	function build( struct overrides = {} ) {
+		var settings = {
+			collectorUrl          : variables.stub.baseUrl(),
+			apiKey                : "k",
+			serverName            : "spec-server",
+			environment           : "testing",
+			tags                  : [ "spec" ],
+			heartbeatIntervalSec  : 30,
+			timeoutMs             : 1000,
+			datasources           : [],
+			datasourceCheckSql    : "SELECT 1",
+			diskPaths             : [],
+			diskDegradedPct       : 10,
+			diskDownPct           : 3,
+			checkTimeoutMs        : 1000,
+			errorDetail           : "redacted",
+			redactKeys            : [ "password" ],
+			redactPatterns        : [],
+			maxStackFrames        : 40,
+			maxBufferedErrors     : 500,
+			maxRoutesPerHeartbeat : 50,
+			agentIdFile           : variables.folder & "/agent-id"
+		}
+		settings.append( arguments.overrides, true )
+		var parts = { settings: settings, log: new tests.helpers.FakeLog() }
+		parts.identity = new bxModules.bxMonitor.models.AgentIdentity( settings )
+		parts.metrics = new bxModules.bxMonitor.models.MetricsBuffer( settings )
+		parts.errors = new bxModules.bxMonitor.models.ErrorBuffer( settings, new bxModules.bxMonitor.models.Redactor( settings ) )
+		parts.checks = new bxModules.bxMonitor.models.Checks( settings )
+		parts.transport = new bxModules.bxMonitor.models.Transport( settings )
+		parts.reporter = new bxModules.bxMonitor.models.Reporter(
+			settings  = settings,
+			identity  = parts.identity,
+			metrics   = parts.metrics,
+			errors    = parts.errors,
+			checks    = parts.checks,
+			transport = parts.transport,
+			log       = parts.log
+		)
+		variables.built.append( parts )
+		return parts
+	}
+
+	function heartbeats() {
+		return variables.stub.received( HEARTBEAT )
+	}
+
+	function run() {
+
+		describe( "Reporter", () => {
+
+			beforeEach( () => {
+				variables.stub = new tests.helpers.StubCollector()
+				variables.folder = getTempDirectory() & "bx-monitor-spec-" & createUUID()
+				directoryCreate( variables.folder )
+				variables.built = []
+			} )
+
+			afterEach( () => {
+				variables.built.each( ( parts ) => {
+					parts.reporter.stop()
+					parts.checks.shutdown()
+				} )
+				variables.stub.stop()
+				directoryDelete( variables.folder, true )
+			} )
+
+			describe( "register", () => {
+
+				it( "registers first with the protocol's payload", () => {
+					var parts = build()
+					parts.reporter.cycle()
+					expect( stub.received( REGISTER ).len() ).toBe( 1 )
+					expect( heartbeats() ).toBeEmpty()
+					var body = stub.received( REGISTER )[ 1 ].body
+					expect( body.protocolVersion ).toBe( 1 )
+					expect( body.agentId ).toBe( parts.identity.get() )
+					expect( body.name ).toBe( "spec-server" )
+					expect( body.environment ).toBe( "testing" )
+					expect( body.tags ).toBe( [ "spec" ] )
+					expect( len( body.host ) ).toBeGT( 0 )
+					expect( body.runtime.boxlangVersion ).toBe( server.boxlang.version )
+					expect( len( body.runtime.javaVersion ) ).toBeGT( 0 )
+					expect( len( body.runtime.os ) ).toBeGT( 0 )
+					expect( [ "miniserver", "commandbox", "cli", "servlet", "lambda", "unknown" ] ).toInclude( body.runtime.runtimeType )
+					expect( body.modules ).toBeArray()
+					expect( body.modules.filter( ( module ) => module.name == "bxMonitor" )[ 1 ].version ).toBe( "0.1.0" )
+					expect( body.startedAt ).toMatch( "^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$" )
+					expect( body.agentVersion ).toBe( "0.1.0" )
+					expect( parts.reporter.state().registered ).toBeTrue()
+				} )
+
+				it( "uses the interval the collector returns", () => {
+					stub.respond( REGISTER, { status: 200, body: '{"serverId":"s","heartbeatIntervalSec":7}' } )
+					var parts = build()
+					expect( parts.reporter.cycle() ).toBe( 7000 )
+					expect( parts.reporter.cycle() ).toBe( 7000 )
+					expect( parts.reporter.state().intervalSec ).toBe( 7 )
+				} )
+
+				it( "keeps its interval when the collector's answer is unusable", () => {
+					for ( var body in [ '{"heartbeatIntervalSec":0}', '{"heartbeatIntervalSec":-1}', '{"heartbeatIntervalSec":999999}', '{"heartbeatIntervalSec":"soon"}', "<html>hello</html>", "", "[1,2]" ] ) {
+						stub.respond( REGISTER, { status: 200, body: body } )
+						var parts = build()
+						expect( parts.reporter.cycle() ).toBe( 30000, "body: #body#" )
+						expect( parts.reporter.state().registered ).toBeTrue()
+					}
+				} )
+
+			} )
+
+			describe( "heartbeat", () => {
+
+				it( "sends the protocol's payload", () => {
+					var parts = build()
+					parts.reporter.cycle()
+					expect( parts.reporter.cycle() ).toBe( 30000 )
+					expect( heartbeats().len() ).toBe( 1 )
+					var body = heartbeats()[ 1 ].body
+					expect( body.protocolVersion ).toBe( 1 )
+					expect( body.agentId ).toBe( parts.identity.get() )
+					expect( body.sentAt ).toMatch( "^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$" )
+					expect( body.uptimeSec ).toBeGTE( 0 )
+					expect( body.status ).toBe( "ok" )
+					expect( body.jvm.heapUsedBytes ).toBeGT( 0 )
+					expect( body.jvm.heapMaxBytes ).toBeGT( 0 )
+					expect( body.jvm.nonHeapUsedBytes ).toBeGT( 0 )
+					expect( body.jvm.threadCount ).toBeGT( 0 )
+					expect( body.checks ).toBe( [] )
+					expect( body.errors ).toBe( [] )
+					expect( body.droppedErrors ).toBe( 0 )
+				} )
+
+				it( "leaves requests out when no request was seen", () => {
+					var parts = build()
+					parts.reporter.cycle()
+					parts.reporter.cycle()
+					expect( heartbeats()[ 1 ].body.keyExists( "requests" ) ).toBeFalse()
+				} )
+
+				it( "includes requests for the interval when some were seen, then leaves them out again", () => {
+					var parts = build()
+					parts.reporter.cycle()
+					parts.metrics.record( "GET /a", 10 )
+					parts.metrics.record( "GET /a", 10, true )
+					parts.reporter.cycle()
+					parts.reporter.cycle()
+					var requests = heartbeats()[ 1 ].body.requests
+					expect( requests.count ).toBe( 2 )
+					expect( requests.errorCount ).toBe( 1 )
+					expect( requests.p50Ms ).toBe( 10 )
+					expect( requests.byRoute[ 1 ].route ).toBe( "GET /a" )
+					expect( heartbeats()[ 2 ].body.keyExists( "requests" ) ).toBeFalse()
+				} )
+
+				it( "sends drained errors and the drop count once", () => {
+					var parts = build( { maxBufferedErrors: 1 } )
+					parts.reporter.cycle()
+					parts.errors.capture( { type: "a", message: "first" } )
+					parts.errors.capture( { type: "b", message: "second password=x" } )
+					parts.reporter.cycle()
+					parts.reporter.cycle()
+					var body = heartbeats()[ 1 ].body
+					expect( body.errors.len() ).toBe( 1 )
+					expect( body.errors[ 1 ].message ).toBe( "second password=[redacted]" )
+					expect( body.errors[ 1 ].keyArray().sort( "textnocase" ) ).toBe( [ "context", "detail", "fingerprint", "message", "occurredAt", "stackTrace", "type" ] )
+					expect( body.droppedErrors ).toBe( 1 )
+					expect( heartbeats()[ 2 ].body.errors ).toBe( [] )
+					expect( heartbeats()[ 2 ].body.droppedErrors ).toBe( 0 )
+				} )
+
+				it( "reports checks and takes the worst as its status", () => {
+					var parts = build()
+					parts.checks.register( "fine", () => { return { status: "ok", detail: "" } } )
+					parts.checks.register( "queue", () => { return { status: "degraded", detail: "slow" } } )
+					parts.reporter.cycle()
+					parts.reporter.cycle()
+					var body = heartbeats()[ 1 ].body
+					expect( body.status ).toBe( "degraded" )
+					expect( body.checks.len() ).toBe( 2 )
+					expect( body.checks[ 2 ].name ).toBe( "queue" )
+					expect( body.checks[ 2 ].keyArray().sort( "textnocase" ) ).toBe( [ "detail", "latencyMs", "name", "status" ] )
+				} )
+
+			} )
+
+			describe( "when the collector misbehaves", () => {
+
+				it( "409 re-registers and resends the same heartbeat", () => {
+					stub.respond( HEARTBEAT, [ { status: 409 }, { status: 204 } ] )
+					var parts = build()
+					parts.reporter.cycle()
+					parts.errors.capture( { type: "a", message: "kept" } )
+					expect( parts.reporter.cycle() ).toBe( 30000 )
+					expect( stub.received( REGISTER ).len() ).toBe( 2 )
+					expect( heartbeats().len() ).toBe( 2 )
+					expect( heartbeats()[ 2 ].body.sentAt ).toBe( heartbeats()[ 1 ].body.sentAt )
+					expect( heartbeats()[ 2 ].body.errors[ 1 ].message ).toBe( "kept" )
+					expect( parts.reporter.state().failures ).toBe( 0 )
+				} )
+
+				it( "409 followed by a failed re-register backs off and keeps the errors", () => {
+					stub.respond( HEARTBEAT, { status: 409 } )
+					stub.respond( REGISTER, [ { status: 200, body: "{}" }, { status: 500 } ] )
+					var parts = build()
+					parts.reporter.cycle()
+					parts.errors.capture( { type: "a", message: "kept" } )
+					expect( parts.reporter.cycle() ).toBe( 5000 )
+					expect( parts.reporter.state().registered ).toBeFalse()
+					expect( parts.errors.size() ).toBe( 1 )
+				} )
+
+				it( "backs off 5 s, 10 s, 20 s ... capped at 5 min when the collector is down", () => {
+					var parts = build( { collectorUrl: "http://127.0.0.1:1" } )
+					var delays = []
+					for ( var i = 1; i <= 8; i++ ) {
+						delays.append( parts.reporter.cycle() )
+					}
+					expect( delays ).toBe( [ 5000, 10000, 20000, 40000, 80000, 160000, 300000, 300000 ] )
+					expect( parts.reporter.state().registered ).toBeFalse()
+				} )
+
+				it( "keeps errors and merges metrics across failed heartbeats", () => {
+					stub.respond( HEARTBEAT, [ { status: 500 }, { status: 500 }, { status: 204 } ] )
+					var parts = build()
+					parts.reporter.cycle()
+					parts.metrics.record( "GET /a", 10 )
+					parts.metrics.record( "GET /a", 10 )
+					parts.errors.capture( { type: "a", message: "early" } )
+					expect( parts.reporter.cycle() ).toBe( 5000 )
+					parts.metrics.record( "GET /a", 10 )
+					parts.metrics.record( "GET /a", 10 )
+					parts.metrics.record( "GET /b", 10 )
+					expect( parts.reporter.cycle() ).toBe( 10000 )
+					expect( parts.reporter.cycle() ).toBe( 30000 )
+					var body = heartbeats()[ 3 ].body
+					expect( body.requests.count ).toBe( 5 )
+					expect( body.errors.len() ).toBe( 1 )
+					expect( body.errors[ 1 ].message ).toBe( "early" )
+					expect( parts.reporter.state().failures ).toBe( 0 )
+				} )
+
+				it( "starts the backoff again from 5 s after a success", () => {
+					stub.respond( HEARTBEAT, [ { status: 500 }, { status: 500 }, { status: 204 }, { status: 500 } ] )
+					var parts = build()
+					parts.reporter.cycle()
+					parts.reporter.cycle()
+					parts.reporter.cycle()
+					parts.reporter.cycle()
+					expect( parts.reporter.cycle() ).toBe( 5000 )
+				} )
+
+				it( "401 is logged once and waits 5 min", () => {
+					stub.respond( REGISTER, { status: 401 } )
+					var parts = build()
+					for ( var i = 1; i <= 3; i++ ) {
+						expect( parts.reporter.cycle() ).toBe( 300000 )
+					}
+					expect( parts.log.count( "error" ) ).toBe( 1 )
+					expect( parts.log.lines( "error" )[ 1 ] ).toInclude( "401" )
+				} )
+
+				it( "401 on a heartbeat keeps the errors for later", () => {
+					stub.respond( HEARTBEAT, { status: 401 } )
+					var parts = build()
+					parts.reporter.cycle()
+					parts.errors.capture( { type: "a", message: "kept" } )
+					expect( parts.reporter.cycle() ).toBe( 300000 )
+					expect( parts.errors.size() ).toBe( 1 )
+					expect( parts.log.count( "error" ) ).toBe( 1 )
+				} )
+
+				it( "426 is logged once and waits 5 min", () => {
+					stub.respond( REGISTER, { status: 426, body: '{"supported":[2]}' } )
+					var parts = build()
+					expect( parts.reporter.cycle() ).toBe( 300000 )
+					expect( parts.reporter.cycle() ).toBe( 300000 )
+					expect( parts.log.count( "error" ) ).toBe( 1 )
+				} )
+
+				it( "413 resends without error bodies", () => {
+					stub.respond( HEARTBEAT, [ { status: 413 }, { status: 204 } ] )
+					var parts = build()
+					parts.reporter.cycle()
+					parts.errors.capture( { type: "database", message: "big", detail: "d", stackTrace: "	at app.A.b(/app/A.bx:1)" }, { a: 1 } )
+					expect( parts.reporter.cycle() ).toBe( 30000 )
+					var slim = heartbeats()[ 2 ].body.errors[ 1 ]
+					expect( slim.type ).toBe( "database" )
+					expect( slim.fingerprint ).toBe( heartbeats()[ 1 ].body.errors[ 1 ].fingerprint )
+					expect( slim.occurredAt ).notToBe( "" )
+					expect( slim.message ).toBe( "" )
+					expect( slim.detail ).toBe( "" )
+					expect( slim.stackTrace ).toBe( "" )
+					expect( slim.context ).toBeEmpty()
+					expect( parts.errors.size() ).toBe( 0 )
+				} )
+
+				it( "a second 413 drops the errors and counts them", () => {
+					stub.respond( HEARTBEAT, [ { status: 413 }, { status: 413 }, { status: 204 } ] )
+					var parts = build()
+					parts.reporter.cycle()
+					parts.errors.capture( { type: "a", message: "one" } )
+					parts.errors.capture( { type: "b", message: "two" } )
+					expect( parts.reporter.cycle() ).toBe( 30000 )
+					expect( heartbeats()[ 3 ].body.errors ).toBe( [] )
+					expect( heartbeats()[ 3 ].body.droppedErrors ).toBe( 2 )
+				} )
+
+				it( "a third 413 is a failure that does not keep resending the errors", () => {
+					stub.respond( HEARTBEAT, { status: 413 } )
+					var parts = build()
+					parts.reporter.cycle()
+					parts.errors.capture( { type: "a", message: "one" } )
+					expect( parts.reporter.cycle() ).toBe( 5000 )
+					expect( parts.errors.size() ).toBe( 0 )
+					expect( parts.errors.drain().dropped ).toBe( 1 )
+				} )
+
+				it( "a check that throws does not stop the heartbeat", () => {
+					var parts = build()
+					parts.checks.register( "broken", () => { throw( message = "nope" ) } )
+					parts.reporter.cycle()
+					expect( parts.reporter.cycle() ).toBe( 30000 )
+					expect( heartbeats()[ 1 ].body.status ).toBe( "down" )
+				} )
+
+			} )
+
+			describe( "deregister", () => {
+
+				it( "posts the reason", () => {
+					var parts = build()
+					parts.reporter.cycle()
+					parts.reporter.deregister()
+					var body = stub.received( DEREGISTER )[ 1 ].body
+					expect( body ).toBe( { protocolVersion: 1, agentId: parts.identity.get(), reason: "shutdown" } )
+				} )
+
+				it( "does nothing when never registered", () => {
+					build().reporter.deregister()
+					expect( stub.received( DEREGISTER ) ).toBeEmpty()
+				} )
+
+				it( "gives up after 2 s", () => {
+					stub.respond( DEREGISTER, { status: 204, delayMs: 5000 } )
+					var parts = build( { timeoutMs: 10000 } )
+					parts.reporter.cycle()
+					var started = getTickCount()
+					parts.reporter.deregister()
+					expect( getTickCount() - started ).toBeLT( 3500 )
+				} )
+
+			} )
+
+			describe( "the background loop", () => {
+
+				it( "start() returns at once, the loop reaches the collector, stop() ends it", () => {
+					stub.respond( REGISTER, { status: 200, body: '{"heartbeatIntervalSec":5}' } )
+					var parts = build()
+					var started = getTickCount()
+					parts.reporter.start()
+					expect( getTickCount() - started ).toBeLT( 200 )
+					expect( parts.reporter.state().running ).toBeTrue()
+					var waited = 0
+					while ( stub.received( REGISTER ).isEmpty() && waited < 3000 ) {
+						sleep( 50 )
+						waited += 50
+					}
+					expect( stub.received( REGISTER ).len() ).toBe( 1 )
+					started = getTickCount()
+					parts.reporter.stop()
+					expect( getTickCount() - started ).toBeLT( 500 )
+					expect( parts.reporter.state().running ).toBeFalse()
+					var before = stub.received().len()
+					sleep( 500 )
+					expect( stub.received().len() ).toBe( before )
+				} )
+
+				it( "start() twice runs one loop", () => {
+					var parts = build()
+					parts.reporter.start()
+					parts.reporter.start()
+					sleep( 800 )
+					expect( stub.received( REGISTER ).len() ).toBe( 1 )
+				} )
+
+				it( "stop() without start() is harmless", () => {
+					build().reporter.stop()
+				} )
+
+			} )
+
+		} )
+
+	}
+
+}

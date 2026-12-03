@@ -1,0 +1,311 @@
+/**
+ * Talks to the collector: registers, then sends one heartbeat per interval
+ * from a single background thread. cycle() makes one attempt and says how
+ * long to wait before the next, so the loop is just cycle-and-wait. When a
+ * send fails, what was taken from the buffers is put back and the wait
+ * doubles from 5 s up to 5 min.
+ */
+class {
+
+	static {
+		PROTOCOL_VERSION   = 1
+		BACKOFF_BASE_MS    = 5000
+		BACKOFF_CAP_MS     = 300000
+		DEREGISTER_TIMEOUT = 2000
+		MIN_INTERVAL_SEC   = 5
+		MAX_INTERVAL_SEC   = 3600
+	}
+
+	function init(
+		required struct settings,
+		required any identity,
+		required any metrics,
+		required any errors,
+		required any checks,
+		required any transport,
+		any log,
+		string agentVersion = "0.1.0"
+	) {
+		variables.settings = arguments.settings
+		variables.identity = arguments.identity
+		variables.metrics = arguments.metrics
+		variables.errors = arguments.errors
+		variables.checks = arguments.checks
+		variables.transport = arguments.transport
+		variables.log = arguments.log ?: javacast( "null", "" )
+		variables.agentVersion = arguments.agentVersion
+		variables.intervalSec = max( 1, val( arguments.settings.heartbeatIntervalSec ?: 30 ) )
+		variables.registered = false
+		variables.failures = 0
+		variables.refusalLogged = false
+		variables.running = createObject( "java", "java.util.concurrent.atomic.AtomicBoolean" ).init( false )
+		variables.stopSignal = javacast( "null", "" )
+		variables.executorName = "bx-monitor-" & createUUID()
+		return this
+	}
+
+	/** One attempt: register when not registered, otherwise a heartbeat. Returns the ms to wait before the next. */
+	numeric function cycle() {
+		try {
+			return variables.registered ? heartbeat() : settle( register() )
+		} catch ( any e ) {
+			say( "warn", "bx-monitor: cycle failed: #e.message#" )
+			return failed()
+		}
+	}
+
+	void function start() {
+		if ( !variables.running.compareAndSet( false, true ) ) {
+			return
+		}
+		var signal = createObject( "java", "java.util.concurrent.CountDownLatch" ).init( 1 )
+		variables.stopSignal = signal
+		var running = variables.running
+		var unit = createObject( "java", "java.util.concurrent.TimeUnit" ).MILLISECONDS
+		runAsync( () => {
+			while ( running.get() ) {
+				var waitMs = cycle()
+				if ( signal.await( javacast( "long", waitMs ), unit ) ) {
+					break
+				}
+			}
+		}, executorNew( variables.executorName, "single" ) )
+	}
+
+	void function stop() {
+		if ( !variables.running.compareAndSet( true, false ) ) {
+			return
+		}
+		try {
+			variables.stopSignal.countDown()
+			executorShutdown( variables.executorName )
+		} catch ( any e ) {
+		}
+	}
+
+	/** Best effort, 2 s at most. Only when the collector knows this agent. */
+	void function deregister() {
+		if ( !variables.registered ) {
+			return
+		}
+		variables.transport.post(
+			"/api/v1/deregister",
+			{ "protocolVersion": static.PROTOCOL_VERSION, "agentId": variables.identity.get(), "reason": "shutdown" },
+			static.DEREGISTER_TIMEOUT
+		)
+		variables.registered = false
+	}
+
+	struct function state() {
+		return {
+			registered  : variables.registered,
+			intervalSec : variables.intervalSec,
+			failures    : variables.failures,
+			running     : variables.running.get()
+		}
+	}
+
+	struct function buildRegister() {
+		var System = createObject( "java", "java.lang.System" )
+		var modules = []
+		var installed = getModuleList()
+		for ( var name in installed ) {
+			modules.append( { "name": name, "version": toString( installed[ name ].version ?: "" ) } )
+		}
+		return {
+			"protocolVersion" : static.PROTOCOL_VERSION,
+			"agentId"         : variables.identity.get(),
+			"name"            : variables.identity.serverName(),
+			"environment"     : toString( variables.settings.environment ?: "" ),
+			"tags"            : variables.settings.tags ?: [],
+			"host"            : variables.identity.hostName(),
+			"runtime"         : {
+				"boxlangVersion" : toString( server.boxlang.version ),
+				"javaVersion"    : toString( System.getProperty( "java.version" ) ),
+				"os"             : System.getProperty( "os.name" ) & " " & System.getProperty( "os.version" ),
+				"runtimeType"    : runtimeType()
+			},
+			"modules"         : modules,
+			"startedAt"       : instant( runtimeBean().getStartTime() ),
+			"agentVersion"    : variables.agentVersion
+		}
+	}
+
+	struct function buildHeartbeat( any rawMetrics, required struct drained, required array checkResults ) {
+		var payload = {
+			"protocolVersion" : static.PROTOCOL_VERSION,
+			"agentId"         : variables.identity.get(),
+			"sentAt"          : instant( createObject( "java", "java.lang.System" ).currentTimeMillis() ),
+			"uptimeSec"       : int( runtimeBean().getUptime() / 1000 ),
+			"status"          : variables.checks.worst( arguments.checkResults ),
+			"jvm"             : jvm(),
+			"checks"          : arguments.checkResults,
+			"errors"          : arguments.drained.errors,
+			"droppedErrors"   : arguments.drained.dropped
+		}
+		if ( !isNull( arguments.rawMetrics ) ) {
+			payload[ "requests" ] = variables.metrics.summarize( arguments.rawMetrics )
+		}
+		return payload
+	}
+
+	private struct function register() {
+		var response = variables.transport.post( "/api/v1/register", buildRegister() )
+		if ( isAccepted( response ) ) {
+			variables.registered = true
+			adoptInterval( response.body )
+		}
+		return response
+	}
+
+	private numeric function heartbeat() {
+		var rawMetrics = variables.metrics.take()
+		var drained = variables.errors.drain()
+		var payload = buildHeartbeat( rawMetrics ?: javacast( "null", "" ), drained, variables.checks.run() )
+		var response = variables.transport.post( "/api/v1/heartbeat", payload )
+
+		if ( response.status == 409 ) {
+			variables.registered = false
+			response = register()
+			if ( isAccepted( response ) ) {
+				response = variables.transport.post( "/api/v1/heartbeat", payload )
+			}
+		}
+		var errorsGivenUp = false
+		if ( response.status == 413 ) {
+			payload.errors = drained.errors.map( ( entry ) => {
+				return { "occurredAt": entry.occurredAt, "fingerprint": entry.fingerprint, "type": entry.type, "message": "", "detail": "", "stackTrace": "", "context": {} }
+			} )
+			response = variables.transport.post( "/api/v1/heartbeat", payload )
+		}
+		if ( response.status == 413 ) {
+			errorsGivenUp = true
+			payload.errors = []
+			payload.droppedErrors = drained.dropped + drained.errors.len()
+			response = variables.transport.post( "/api/v1/heartbeat", payload )
+		}
+
+		if ( !isAccepted( response ) ) {
+			if ( !isNull( rawMetrics ) ) {
+				variables.metrics.merge( rawMetrics )
+			}
+			if ( errorsGivenUp ) {
+				variables.errors.restore( [], drained.dropped + drained.errors.len() )
+			} else {
+				variables.errors.restore( drained.errors, drained.dropped )
+			}
+		}
+		return settle( response )
+	}
+
+	private numeric function settle( required struct response ) {
+		if ( isAccepted( arguments.response ) ) {
+			variables.failures = 0
+			variables.refusalLogged = false
+			return variables.intervalSec * 1000
+		}
+		if ( arguments.response.status == 401 || arguments.response.status == 426 ) {
+			if ( !variables.refusalLogged ) {
+				variables.refusalLogged = true
+				say( "error", arguments.response.status == 401
+					? "bx-monitor: the collector answered 401. Check apiKey. Nothing is reported until it is accepted; retrying every 5 minutes."
+					: "bx-monitor: the collector answered 426: it does not support protocol version #static.PROTOCOL_VERSION#. #left( arguments.response.body, 200 )# Retrying every 5 minutes." )
+			}
+			return static.BACKOFF_CAP_MS
+		}
+		if ( variables.failures == 0 ) {
+			say( "warn", "bx-monitor: the collector is not reachable (#arguments.response.status == 0 ? arguments.response.error : 'status ' & arguments.response.status#). Retrying with a growing delay." )
+		}
+		return failed()
+	}
+
+	private numeric function failed() {
+		variables.failures++
+		return min( static.BACKOFF_BASE_MS * ( 2 ^ min( variables.failures - 1, 20 ) ), static.BACKOFF_CAP_MS )
+	}
+
+	private boolean function isAccepted( required struct response ) {
+		return arguments.response.status >= 200 && arguments.response.status < 300
+	}
+
+	private void function adoptInterval( required string body ) {
+		try {
+			if ( !isJSON( arguments.body ) ) {
+				return
+			}
+			var parsed = jsonDeserialize( arguments.body )
+			if ( !isStruct( parsed ) || !parsed.keyExists( "heartbeatIntervalSec" ) || !isNumeric( parsed.heartbeatIntervalSec ) ) {
+				return
+			}
+			if ( parsed.heartbeatIntervalSec >= static.MIN_INTERVAL_SEC && parsed.heartbeatIntervalSec <= static.MAX_INTERVAL_SEC ) {
+				variables.intervalSec = int( parsed.heartbeatIntervalSec )
+			}
+		} catch ( any e ) {
+		}
+	}
+
+	private struct function jvm() {
+		var ManagementFactory = createObject( "java", "java.lang.management.ManagementFactory" )
+		var memory = ManagementFactory.getMemoryMXBean()
+		var out = {
+			"heapUsedBytes"    : memory.getHeapMemoryUsage().getUsed(),
+			"heapMaxBytes"     : memory.getHeapMemoryUsage().getMax(),
+			"nonHeapUsedBytes" : memory.getNonHeapMemoryUsage().getUsed(),
+			"threadCount"      : ManagementFactory.getThreadMXBean().getThreadCount()
+		}
+		try {
+			var cpu = ManagementFactory.getOperatingSystemMXBean().getProcessCpuLoad()
+			if ( cpu >= 0 ) {
+				out[ "processCpuLoad" ] = round( cpu * 10000 ) / 10000
+			}
+		} catch ( any e ) {
+		}
+		return out
+	}
+
+	private string function runtimeType() {
+		try {
+			var System = createObject( "java", "java.lang.System" )
+			if ( len( System.getenv( "AWS_LAMBDA_FUNCTION_NAME" ) ?: "" ) ) {
+				return "lambda"
+			}
+			var command = lCase( System.getProperty( "sun.java.command" ) ?: "" )
+			if ( command contains "miniserver" ) {
+				return "miniserver"
+			}
+			if ( command contains "runwar" || len( System.getProperty( "runwar.version" ) ?: "" ) ) {
+				return "commandbox"
+			}
+			if ( server.boxlang.cliMode ?: false ) {
+				return "cli"
+			}
+			if ( server.boxlang.webMode ?: false ) {
+				return "servlet"
+			}
+		} catch ( any e ) {
+		}
+		return "unknown"
+	}
+
+	private any function runtimeBean() {
+		return createObject( "java", "java.lang.management.ManagementFactory" ).getRuntimeMXBean()
+	}
+
+	private string function instant( required numeric epochMs ) {
+		return createObject( "java", "java.time.Instant" )
+			.ofEpochMilli( javacast( "long", arguments.epochMs ) )
+			.truncatedTo( createObject( "java", "java.time.temporal.ChronoUnit" ).SECONDS )
+			.toString()
+	}
+
+	private void function say( required string level, required string message ) {
+		if ( isNull( variables.log ) ) {
+			return
+		}
+		try {
+			invoke( variables.log, arguments.level, [ arguments.message ] )
+		} catch ( any e ) {
+		}
+	}
+
+}
