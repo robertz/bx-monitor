@@ -1,0 +1,52 @@
+/**
+ * bx-monitor: pushes registration, heartbeats and errors from this BoxLang
+ * runtime to a collector you host. Outbound only: it opens no listener and
+ * adds no route. Settings go in boxlang.json under modules.bxMonitor.settings.
+ * What is sent is documented in docs/PROTOCOL.md.
+ */
+class {
+
+	this.version     = "0.1.0";
+	this.mapping     = "bxMonitor";
+	this.author      = "Robert Zehnder";
+	this.description = "Outbound-only monitoring: heartbeats, checks, request stats and redacted errors pushed to a self-hosted collector.";
+	this.enabled     = true;
+
+	function configure() {
+		settings = {
+			enabled               : true,
+			collectorUrl          : "",
+			apiKey                : "",
+			// "": the hostname
+			serverName            : "",
+			environment           : "production",
+			tags                  : [],
+			// the collector's register response overrides this
+			heartbeatIntervalSec  : 30,
+			timeoutMs             : 5000,
+			datasources           : [],
+			datasourceCheckSql    : "SELECT 1",
+			diskPaths             : [],
+			diskDegradedPct       : 10,
+			diskDownPct           : 3,
+			checkTimeoutMs        : 5000,
+			captureErrors         : true,
+			// "full" | "redacted" | "none"
+			errorDetail           : "redacted",
+			redactKeys            : [ "password", "passwd", "secret", "token", "apikey", "api_key", "authorization", "cookie", "session", "ssn" ],
+			redactPatterns        : [],
+			maxStackFrames        : 40,
+			maxBufferedErrors     : 500,
+			maxRoutesPerHeartbeat : 50,
+			// "": <BoxLang home>/bx-monitor/agent-id
+			agentIdFile           : ""
+		};
+	}
+
+	function onLoad() {
+	}
+
+	function onUnload() {
+	}
+
+}

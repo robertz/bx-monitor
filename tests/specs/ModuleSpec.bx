@@ -1,0 +1,28 @@
+/** The module as installed in the test home: no collectorUrl, so it is inert. */
+class extends="testbox.system.BaseSpec" {
+
+	function run() {
+
+		describe( "bxMonitor module", () => {
+
+			it( "registers its default settings", () => {
+				var settings = getModuleInfo( "bxMonitor" ).settings
+				expect( settings.enabled ).toBeTrue()
+				expect( settings.collectorUrl ).toBe( "" )
+				expect( settings.heartbeatIntervalSec ).toBe( 30 )
+				expect( settings.timeoutMs ).toBe( 5000 )
+				expect( settings.errorDetail ).toBe( "redacted" )
+				expect( settings.redactKeys ).toBe( [ "password", "passwd", "secret", "token", "apikey", "api_key", "authorization", "cookie", "session", "ssn" ] )
+				expect( settings.maxBufferedErrors ).toBe( 500 )
+				expect( settings.maxRoutesPerHeartbeat ).toBe( 50 )
+				expect( settings.maxStackFrames ).toBe( 40 )
+				expect( settings.datasourceCheckSql ).toBe( "SELECT 1" )
+				expect( settings.diskDegradedPct ).toBe( 10 )
+				expect( settings.diskDownPct ).toBe( 3 )
+			} )
+
+		} )
+
+	}
+
+}

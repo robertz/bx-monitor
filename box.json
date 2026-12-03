@@ -1,0 +1,45 @@
+{
+    "name":"BxMonitor",
+    "version":"0.1.0",
+    "author":"Robert Zehnder",
+    "slug":"bx-monitor",
+    "shortDescription":"Outbound-only monitoring for any BoxLang server: pushes registration, heartbeats, checks, request stats and redacted errors to a collector you host yourself.",
+    "type":"boxlang-modules",
+    "keywords":[
+        "boxlang",
+        "monitoring",
+        "heartbeat",
+        "errors",
+        "self-hosted"
+    ],
+    "boxlang":{
+        "minimumVersion":"1.19.0",
+        "moduleName":"bxMonitor"
+    },
+    "private":false,
+    "license":[
+        {
+            "type":"MIT",
+            "URL":"https://opensource.org/licenses/MIT"
+        }
+    ],
+    "devDependencies":{
+        "testbox":"^7.0.0",
+        "bx-compat-cfml":"^1.36.0"
+    },
+    "installPaths":{
+        "testbox":"testbox/",
+        "bx-compat-cfml":"test-modules/bx-compat-cfml/"
+    },
+    "ignore":[
+        "**/.*",
+        "tests/**",
+        "testbox/**",
+        "boxlang_modules/**",
+        "test-modules/**",
+        "run-tests.bxs",
+        "setup-tests.bxs",
+        "scripts/**",
+        "docs/superpowers/**"
+    ]
+}

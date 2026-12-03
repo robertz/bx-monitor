@@ -1,0 +1,30 @@
+/**
+ * Once per checkout: makes two BoxLang homes for the specs, .tmp/bxhome (this
+ * folder as bxMonitor) and .tmp/bxhome-compat (the same with bx-compat-cfml,
+ * which many apps load and which changes how BoxLang treats nulls).
+ * Homes of their own so a bx-monitor installed in ~/.boxlang/modules can't
+ * stand in for this checkout.
+ *
+ *   box install
+ *   bash scripts/test.sh
+ */
+paths = createObject( "java", "java.nio.file.Paths" )
+files = createObject( "java", "java.nio.file.Files" )
+for ( required in [ "testbox", "test-modules/bx-compat-cfml" ] ) {
+	if ( !files.exists( paths.get( expandPath( required ) ), [] ) ) {
+		println( "#required# is missing: run `box install` first, then this again." )
+		createObject( "java", "java.lang.System" ).exit( 1 )
+	}
+}
+function link( required string home, required string name, required string target ) {
+	var modules = paths.get( expandPath( ".tmp/#home#/modules" ) )
+	files.createDirectories( modules )
+	var linkPath = modules.resolve( name )
+	if ( !files.exists( linkPath, [] ) ) {
+		files.createSymbolicLink( linkPath, paths.get( target ) )
+	}
+}
+link( "bxhome", "bx-monitor", "../../.." )
+link( "bxhome-compat", "bx-monitor", "../../.." )
+link( "bxhome-compat", "bx-compat-cfml", "../../../test-modules/bx-compat-cfml" )
+println( "Test homes ready in .tmp. Run `bash scripts/test.sh` now." )
