@@ -1,0 +1,20 @@
+/**
+ * Runs Agent.shutdown() when the JVM exits. A CLI process that is stopped by
+ * a signal (a BoxExpress app, say) never unloads its modules, so without this
+ * the collector would not hear a deregister and would wait out the heartbeat.
+ */
+class {
+
+	function init( required any agent ) {
+		variables.agent = arguments.agent
+		return this
+	}
+
+	function run() {
+		try {
+			variables.agent.shutdown()
+		} catch ( any e ) {
+		}
+	}
+
+}

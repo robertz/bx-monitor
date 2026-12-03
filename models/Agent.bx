@@ -8,7 +8,6 @@ class {
 
 	static {
 		STARTED_KEY = "bxMonitorStartedAt"
-		ERROR_KEY   = "bxMonitorError"
 	}
 
 	function init( required struct settings, any log, string agentVersion = "0.1.0" ) {
@@ -30,6 +29,7 @@ class {
 		}
 		variables.active = !len( variables.reason )
 		variables.clock = createObject( "java", "java.lang.System" )
+		variables.closing = createObject( "java", "java.util.concurrent.atomic.AtomicBoolean" ).init( false )
 		if ( variables.active ) {
 			variables.metrics = new MetricsBuffer( arguments.settings )
 			variables.errors = new ErrorBuffer( arguments.settings, new Redactor( arguments.settings ) )
@@ -89,10 +89,21 @@ class {
 		} catch ( any e ) {
 			complain( "could not start the reporter", e )
 		}
+		try {
+			if ( isNull( variables.exitHook ) ) {
+				variables.exitHook = createObject( "java", "java.lang.Thread" ).init(
+					createDynamicProxy( new ShutdownHook( this ), [ "java.lang.Runnable" ] ),
+					"bx-monitor-shutdown"
+				)
+				createObject( "java", "java.lang.Runtime" ).getRuntime().addShutdownHook( variables.exitHook )
+			}
+		} catch ( any e ) {
+		}
 	}
 
+	/** Runs once: the module's unload and the JVM exit hook can both call it, at the same moment. */
 	void function shutdown() {
-		if ( !variables.active ) {
+		if ( !variables.active || !variables.closing.compareAndSet( false, true ) ) {
 			return
 		}
 		try {
@@ -105,6 +116,15 @@ class {
 		}
 		variables.checks.shutdown()
 		variables.transport.shutdown()
+		try {
+			if ( !isNull( variables.exitHook ) ) {
+				var hook = variables.exitHook
+				variables.exitHook = javacast( "null", "" )
+				createObject( "java", "java.lang.Runtime" ).getRuntime().removeShutdownHook( hook )
+			}
+		} catch ( any e ) {
+			// the JVM is already exiting and the hook is what called this
+		}
 	}
 
 	/** context: a struct; anything else is kept as { value: ... } */
@@ -149,16 +169,6 @@ class {
 		}
 	}
 
-	void function markRequestError() {
-		if ( !variables.active ) {
-			return
-		}
-		try {
-			request[ static.ERROR_KEY ] = true
-		} catch ( any e ) {
-		}
-	}
-
 	/** Records the request once: a second call for the same request does nothing. */
 	void function requestEnded( string route = "", boolean isError = false ) {
 		if ( !variables.active ) {
@@ -170,13 +180,22 @@ class {
 			}
 			var startedAt = request[ static.STARTED_KEY ]
 			request.delete( static.STARTED_KEY )
-			var failed = arguments.isError || ( request[ static.ERROR_KEY ] ?: false )
-			request.delete( static.ERROR_KEY )
 			variables.metrics.record(
 				arguments.route,
 				( variables.clock.nanoTime() - startedAt ) / 1000000,
-				failed
+				arguments.isError
 			)
+		} catch ( any e ) {
+		}
+	}
+
+	/** For a host that times its own requests (BoxExpress). */
+	void function recordRequest( string route = "", numeric durationMs = 0, boolean isError = false ) {
+		if ( !variables.active ) {
+			return
+		}
+		try {
+			variables.metrics.record( arguments.route, max( arguments.durationMs, 0 ), arguments.isError )
 		} catch ( any e ) {
 		}
 	}

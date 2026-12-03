@@ -3,6 +3,10 @@
  * exception as the first of its listener args and is not followed by
  * onRequestEnd, so the request is recorded here too. Only the route and
  * method go into the error's context: no query string, form or headers.
+ *
+ * BoxExpress announces onExpressError once per request, including for errors
+ * an error handler then answers; whether the request counts as failed is left
+ * to the status on its end event.
  */
 class {
 
@@ -26,15 +30,20 @@ class {
 
 	function onExpressError( data ) {
 		try {
-			if ( !server.keyExists( "bxMonitorAgent" ) || !server.bxMonitorAgent.isActive() ) {
+			if ( !server.keyExists( "bxMonitorAgent" ) || !server.bxMonitorAgent.isActive() || !arguments.data.keyExists( "exception" ) ) {
 				return
 			}
-			var thrown = arguments.data.exception ?: arguments.data.error ?: javacast( "null", "" )
-			if ( !isNull( thrown ) ) {
-				var pattern = arguments.data.route ?: ""
-				server.bxMonitorAgent.captureError( thrown, context( isSimpleValue( pattern ) && len( pattern ) ? pattern : route() ) )
+			var method = uCase( toString( arguments.data.method ?: "" ) )
+			var pattern = toString( arguments.data.route ?: "" )
+			var details = {}
+			details[ "route" ] = find( " ", pattern ) ? pattern : trim( method & " " & ( len( pattern ) ? pattern : "<unmatched>" ) )
+			if ( len( method ) ) {
+				details[ "method" ] = method
 			}
-			server.bxMonitorAgent.markRequestError()
+			if ( isBoolean( arguments.data.responseSent ?: "" ) && arguments.data.responseSent ) {
+				details[ "responseSent" ] = true
+			}
+			server.bxMonitorAgent.captureError( arguments.data.exception, details )
 		} catch ( any e ) {
 		}
 	}

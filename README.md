@@ -167,8 +167,8 @@ Both functions do nothing when the module is disabled and never throw, whatever 
 
 ## How it works
 
-- **One background thread** runs the reporting loop, and no request thread ever touches the network. `onRuntimeStart` starts the loop. The module's `onUnload` stops it, waits up to a second for a cycle that is under way, and sends the goodbye with a 2 second limit; nothing is sent after the goodbye.
-- **Your request threads only write to memory.** The runtime's `onRequestStart` / `onRequestEnd` / `onError` events (and BoxExpress's `onExpressRequestStart` / `onExpressRequestEnd` / `onExpressError` when it announces them) add to a per-route histogram and a bounded error queue. Every one of those calls is wrapped so nothing it does can throw into your app. Redacting and fingerprinting an error happens later, on the background thread.
+- **One background thread** runs the reporting loop, and no request thread ever touches the network. `onRuntimeStart` starts the loop. The module's `onUnload`, or a JVM shutdown hook when the process is stopped by a signal without unloading its modules (a BoxExpress app), stops it, waits up to a second for a cycle that is under way, and sends the goodbye with a 2 second limit; nothing is sent after the goodbye.
+- **Your request threads only write to memory.** The runtime's `onRequestStart` / `onRequestEnd` / `onError` events, or BoxExpress's `onExpressRequestEnd` / `onExpressError` in a BoxExpress app, add to a per-route histogram and a bounded error queue. Every one of those calls is wrapped so nothing it does can throw into your app. Redacting and fingerprinting an error happens later, on the background thread.
 - **Bounded memory.** Request timings are a fixed-size histogram per route, never a list of requests. At most ten times `maxRoutesPerHeartbeat` routes are tracked; more are counted as `<other>`. At most `maxBufferedErrors` errors are held.
 - **Collector down?** The wait between attempts doubles from 5 seconds to a 5 minute cap. Request stats for the missed intervals are merged into the next heartbeat that gets through; errors wait in their queue. Your app is not told and does not notice.
 - **Collector answers** `409` (it no longer knows this server): register again, resend. `401` or `426`: logged once at ERROR, then retried every 5 minutes. `413`: resent without error bodies, then without errors.
@@ -192,6 +192,17 @@ On BoxLang 1.19.0 (`scripts/e2e.sh` runs this against MiniServer):
 - `onError` is not followed by `onRequestEnd`, so a failed request is recorded from `onError`.
 - CLI scripts also announce request events; they are not counted as requests.
 - Listening for BoxExpress's events when BoxExpress isn't installed is harmless.
+- On boxlang-express 0.2.32 (`scripts/e2e-boxexpress.sh`): requests arrive under their route pattern, concurrent ones are all counted, thrown errors arrive redacted, and `SIGTERM` sends the goodbye.
+
+## BoxExpress
+
+A [BoxExpress](https://github.com/robertz/boxlang-express) request never fires the runtime's request events, so the module listens to the lifecycle events BoxExpress announces from 0.2.31 on. Nothing needs configuring: install both modules and set `collectorUrl`. On an older BoxExpress the server still registers and sends heartbeats, without request stats or automatic error capture.
+
+- A request is named by its route pattern (`GET /feeds/:id`), never its path, so ids don't multiply routes. One that matched no route (a `404`, a static file, a rate-limit `429`) is `GET <unmatched>`.
+- The duration is the one BoxExpress measured, the same figure as its access log.
+- A request counts as an error when the status sent is 500 or above.
+- Every error BoxExpress announces is captured, including one your error handler turns into a tidy `404`; the request itself is still counted by its status. An error raised after the response went out (a client that hung up mid-download arrives this way) has `responseSent: true` in its context.
+- WebSocket upgrades and messages announce no request events, so they are not counted.
 
 ## Agent id
 
@@ -210,7 +221,6 @@ On an ephemeral filesystem that is writable (most containers), the file is writt
 - An answer from the collector other than the ones the protocol names (a `400`, say) is treated like an unreachable collector and retried with backoff.
 - A short CLI script registers on every run. Set `enabled` to `false` for CLI use if that is noise.
 - `runtimeType` is `miniserver`, `commandbox`, `cli`, `servlet`, `lambda` or `unknown`. Only `miniserver` and `cli` have been checked on a real runtime.
-- BoxExpress's `onExpress*` events didn't exist when this was written. The listeners read `route`, `method`, `statusCode` and `exception` from the event and fall back to the runtime's events when those aren't there.
 - CommandBox, servlet containers and Lambda have not been tested.
 
 ## Development
@@ -221,7 +231,7 @@ bash scripts/test.sh
 bash scripts/e2e.sh
 ```
 
-`scripts/test.sh` runs the TestBox specs twice, in a plain BoxLang home and in one with `bx-compat-cfml`. `scripts/e2e.sh` installs this checkout into a scratch home, runs MiniServer against the stub collector, and fails unless a register, a heartbeat and a deregister arrived and no secret from a deliberately failing request did.
+`scripts/test.sh` runs the TestBox specs twice, in a plain BoxLang home and in one with `bx-compat-cfml`. `scripts/e2e.sh` installs this checkout into a scratch home, runs MiniServer against the stub collector, and fails unless a register, a heartbeat and a deregister arrived and no secret from a deliberately failing request did. `scripts/e2e-boxexpress.sh` does the same with a BoxExpress app, from a boxlang-express checkout beside this one (or `BOXEXPRESS_DIR`).
 
 ## License
 

@@ -9,4 +9,6 @@ First version.
 - `monitorCaptureException()` and `monitorRegisterCheck()`.
 - Redaction by key, query string, `key=value` in text, Bearer tokens and custom patterns; `errorDetail` of `full`, `redacted` or `none`.
 - Exponential backoff when the collector is unreachable; handling for `409`, `401`, `426` and `413`.
+- BoxExpress (boxlang-express 0.2.31+): requests are recorded from `onExpressRequestEnd` under their route pattern with BoxExpress's own duration, and errors captured from `onExpressError`.
+- A JVM shutdown hook sends the goodbye when a process is stopped without unloading its modules.
 - Inert when disabled, or when `collectorUrl` is empty, unresolved or not an http(s) URL.

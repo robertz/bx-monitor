@@ -1,8 +1,10 @@
 /**
- * Times web requests. Listens to the runtime's own request events and, when
- * BoxExpress announces them, to its onExpressRequestStart / onExpressRequestEnd,
- * whose route pattern (GET /users/:id) is the better name for the request.
- * Whichever end event comes first records the request; the other is ignored.
+ * Times web requests from the runtime's own request events. A BoxExpress
+ * request never fires those; it announces onExpressRequestEnd instead
+ * (boxlang-express 0.2.31+), which already carries the route pattern
+ * (GET /users/:id), the status and the duration. BoxExpress requests share
+ * one request scope, so nothing about them is kept there, and its start event
+ * is deliberately not listened to: with no listener BoxExpress skips it.
  */
 class {
 
@@ -27,21 +29,16 @@ class {
 		}
 	}
 
-	function onExpressRequestStart( data ) {
-		try {
-			if ( server.keyExists( "bxMonitorAgent" ) ) {
-				server.bxMonitorAgent.requestStarted()
-			}
-		} catch ( any e ) {
-		}
-	}
-
 	function onExpressRequestEnd( data ) {
 		try {
-			if ( server.keyExists( "bxMonitorAgent" ) && server.bxMonitorAgent.isActive() ) {
-				var status = val( arguments.data.statusCode ?: arguments.data.status ?: 0 )
-				server.bxMonitorAgent.requestEnded( expressRoute( arguments.data ), status >= 500 )
+			if ( !server.keyExists( "bxMonitorAgent" ) || !server.bxMonitorAgent.isActive() ) {
+				return
 			}
+			var took = arguments.data.durationMs ?: ""
+			if ( !isNumeric( took ) ) {
+				return
+			}
+			server.bxMonitorAgent.recordRequest( expressRoute( arguments.data ), took, val( arguments.data.status ?: 0 ) >= 500 )
 		} catch ( any e ) {
 		}
 	}
@@ -63,15 +60,11 @@ class {
 	}
 
 	private string function expressRoute( required any data ) {
-		try {
-			var pattern = arguments.data.route ?: arguments.data.pattern ?: ""
-			if ( isSimpleValue( pattern ) && len( pattern ) ) {
-				var method = arguments.data.method ?: cgi.request_method
-				return find( " ", pattern ) ? pattern : uCase( method ) & " " & pattern
-			}
-		} catch ( any e ) {
+		var route = toString( arguments.data.route ?: "" )
+		if ( find( " ", route ) ) {
+			return route
 		}
-		return scriptRoute()
+		return trim( uCase( toString( arguments.data.method ?: "" ) ) & " " & ( len( route ) ? route : "<unmatched>" ) )
 	}
 
 }

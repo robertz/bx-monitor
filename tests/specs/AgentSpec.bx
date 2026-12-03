@@ -67,7 +67,7 @@ class extends="testbox.system.BaseSpec" {
 					agent.start()
 					agent.requestStarted()
 					agent.requestEnded( "GET /a" )
-					agent.markRequestError()
+					agent.recordRequest( "GET /a", 5 )
 					agent.captureError( { message: "x" } )
 					agent.registerCheck( "c", () => { return { status: "ok" } } )
 					agent.shutdown()
@@ -129,19 +129,6 @@ class extends="testbox.system.BaseSpec" {
 					expect( lastHeartbeat().requests.p95Ms ).toBeGTE( 20 )
 				} )
 
-				it( "markRequestError makes the request count as an error", () => {
-					var agent = make()
-					agent.requestStarted()
-					agent.markRequestError()
-					agent.requestEnded( "GET /a" )
-					agent.requestStarted()
-					agent.requestEnded( "GET /a" )
-					agent.reporter().cycle()
-					agent.reporter().cycle()
-					expect( lastHeartbeat().requests.count ).toBe( 2 )
-					expect( lastHeartbeat().requests.errorCount ).toBe( 1 )
-				} )
-
 				it( "captureError sends the error with the next heartbeat", () => {
 					var agent = make()
 					agent.captureError( { type: "database", message: "down password=p" }, { route: "GET /a" } )
@@ -199,6 +186,22 @@ class extends="testbox.system.BaseSpec" {
 					expect( agent.state() ).toBe( { active: true, running: true, registered: true } )
 					agent.shutdown()
 					expect( agent.state().running ).toBeFalse()
+					expect( stub.received( "/api/v1/deregister" ).len() ).toBe( 1 )
+				} )
+
+				it( "a second shutdown sends nothing more", () => {
+					var agent = make()
+					agent.reporter().cycle()
+					agent.shutdown()
+					agent.shutdown()
+					expect( stub.received( "/api/v1/deregister" ).len() ).toBe( 1 )
+				} )
+
+				it( "says goodbye once when two threads shut it down together", () => {
+					var agent = make()
+					agent.reporter().cycle()
+					var both = [ runAsync( () => agent.shutdown() ), runAsync( () => agent.shutdown() ) ]
+					both.each( ( pending ) => pending.get() )
 					expect( stub.received( "/api/v1/deregister" ).len() ).toBe( 1 )
 				} )
 

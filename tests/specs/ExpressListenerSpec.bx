@@ -1,0 +1,158 @@
+/**
+ * The listeners against BoxExpress's lifecycle events as boxlang-express
+ * 0.2.31+ announces them (docs/lifecycle-events.md there):
+ *   onExpressRequestEnd { method, path, route, status, durationMs }
+ *   onExpressError      { exception, method, path, route, responseSent }
+ */
+class extends="testbox.system.BaseSpec" {
+
+	function ended( struct overrides = {} ) {
+		var data = { method: "GET", path: "/feeds/42", route: "GET /feeds/:id", status: 200, durationMs: 40.25 }
+		data.append( arguments.overrides, true )
+		variables.requests.onExpressRequestEnd( data )
+	}
+
+	function failed( struct overrides = {} ) {
+		var data = {
+			exception: { type: "Demo.Failure", message: "boom password=hunter2" },
+			method: "GET",
+			path: "/feeds/42",
+			route: "GET /feeds/:id",
+			responseSent: false
+		}
+		data.append( arguments.overrides, true )
+		variables.errors.onExpressError( data )
+	}
+
+	function heartbeat() {
+		variables.agent.reporter().cycle()
+		variables.agent.reporter().cycle()
+		return variables.stub.received( "/api/v1/heartbeat" ).last().body
+	}
+
+	function run() {
+
+		describe( "BoxExpress lifecycle events", () => {
+
+			beforeEach( () => {
+				variables.stub = new tests.helpers.StubCollector()
+				variables.folder = getTempDirectory() & "bx-monitor-spec-" & createUUID()
+				directoryCreate( variables.folder )
+				var settings = duplicate( getModuleInfo( "bxMonitor" ).settings )
+				settings.collectorUrl = variables.stub.baseUrl()
+				settings.apiKey = "k"
+				settings.serverName = "spec-server"
+				settings.timeoutMs = 1000
+				settings.agentIdFile = variables.folder & "/agent-id"
+				variables.agent = new bxModules.bxMonitor.models.Agent( settings, new tests.helpers.FakeLog() )
+				variables.hadAgent = server.keyExists( "bxMonitorAgent" )
+				if ( variables.hadAgent ) {
+					variables.previousAgent = server.bxMonitorAgent
+				}
+				server.bxMonitorAgent = variables.agent
+				variables.requests = new bxModules.bxMonitor.interceptors.RequestListener()
+				variables.errors = new bxModules.bxMonitor.interceptors.ErrorListener()
+			} )
+
+			afterEach( () => {
+				if ( variables.hadAgent ) {
+					server.bxMonitorAgent = variables.previousAgent
+				} else {
+					server.delete( "bxMonitorAgent" )
+				}
+				variables.agent.shutdown()
+				variables.stub.stop()
+				directoryDelete( variables.folder, true )
+			} )
+
+			it( "records a request from the end event alone, under its route pattern and with BoxExpress's duration", () => {
+				ended()
+				var requests = heartbeat().requests
+				expect( requests.count ).toBe( 1 )
+				expect( requests.errorCount ).toBe( 0 )
+				expect( requests.byRoute[ 1 ].route ).toBe( "GET /feeds/:id" )
+				expect( requests.p95Ms ).toBeGTE( 40 )
+				expect( requests.p95Ms ).toBeLT( 200 )
+			} )
+
+			it( "records every request when several are in flight at once", () => {
+				ended()
+				ended( { route: "POST /feeds" } )
+				ended()
+				expect( heartbeat().requests.count ).toBe( 3 )
+			} )
+
+			it( "does not listen for the start event, so BoxExpress never builds its payload", () => {
+				expect( structKeyExists( variables.requests, "onExpressRequestStart" ) ).toBeFalse()
+			} )
+
+			it( "counts a 5xx as an error and a 4xx as not", () => {
+				ended( { status: 500 } )
+				ended( { status: 503 } )
+				ended( { status: 404 } )
+				var requests = heartbeat().requests
+				expect( requests.count ).toBe( 3 )
+				expect( requests.errorCount ).toBe( 2 )
+			} )
+
+			it( "names an unmatched request by its method", () => {
+				ended( { method: "POST", path: "/nope", route: "<unmatched>", status: 404 } )
+				expect( heartbeat().requests.byRoute[ 1 ].route ).toBe( "POST <unmatched>" )
+			} )
+
+			it( "ignores an end event without a usable duration", () => {
+				variables.requests.onExpressRequestEnd( { method: "GET", route: "GET /a", status: 200 } )
+				variables.requests.onExpressRequestEnd( { method: "GET", route: "GET /a", status: 200, durationMs: "soon" } )
+				variables.requests.onExpressRequestEnd( {} )
+				expect( heartbeat().keyExists( "requests" ) ).toBeFalse()
+			} )
+
+			it( "captures the error with the route pattern and the method, redacted", () => {
+				failed()
+				var sent = heartbeat().errors
+				expect( sent.len() ).toBe( 1 )
+				expect( sent[ 1 ].type ).toBe( "Demo.Failure" )
+				expect( sent[ 1 ].message ).toBe( "boom password=[redacted]" )
+				expect( sent[ 1 ].context.route ).toBe( "GET /feeds/:id" )
+				expect( sent[ 1 ].context.method ).toBe( "GET" )
+				expect( sent[ 1 ].context.keyExists( "path" ) ).toBeFalse()
+				expect( sent[ 1 ].context.keyExists( "responseSent" ) ).toBeFalse()
+			} )
+
+			it( "takes the method from the event when no route matched", () => {
+				failed( { method: "POST", route: "<unmatched>" } )
+				var context = heartbeat().errors[ 1 ].context
+				expect( context.route ).toBe( "POST <unmatched>" )
+				expect( context.method ).toBe( "POST" )
+			} )
+
+			it( "flags an error that came after the response was sent", () => {
+				failed( { responseSent: true } )
+				expect( heartbeat().errors[ 1 ].context.responseSent ).toBeTrue()
+			} )
+
+			it( "captures a plain value passed to next( err )", () => {
+				failed( { exception: "out of stock" } )
+				expect( heartbeat().errors[ 1 ].message ).toBe( "out of stock" )
+			} )
+
+			it( "leaves the request's error count to the status that was sent", () => {
+				failed()
+				ended( { status: 404 } )
+				var beat = heartbeat()
+				expect( beat.errors.len() ).toBe( 1 )
+				expect( beat.requests.errorCount ).toBe( 0 )
+			} )
+
+			it( "never throws on an event it cannot read", () => {
+				variables.requests.onExpressRequestEnd( javacast( "null", "" ) )
+				variables.errors.onExpressError( javacast( "null", "" ) )
+				variables.errors.onExpressError( {} )
+				expect( heartbeat().keyExists( "requests" ) ).toBeFalse()
+			} )
+
+		} )
+
+	}
+
+}

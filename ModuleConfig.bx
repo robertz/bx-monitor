@@ -42,6 +42,10 @@ class {
 			agentIdFile           : ""
 		};
 
+		// A listener is only bound to points that exist when it is registered, and
+		// BoxExpress declares its own on first use, which is after this module loads.
+		customInterceptionPoints = [ "onExpressRequestEnd", "onExpressError" ];
+
 		interceptors = [
 			{ class: "interceptors.RuntimeListener", properties: {} },
 			{ class: "interceptors.RequestListener", properties: {} },
