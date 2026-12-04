@@ -5,7 +5,7 @@
  *
  *   stub = new tests.helpers.StubCollector()
  *   stub.respond( "/api/v1/heartbeat", [ { status: 409 }, { status: 204 } ] )   // one per request, the last repeats
- *   stub.received( "/api/v1/heartbeat" )   // [ { path, headers, body } ], body parsed from JSON
+ *   stub.received( "/api/v1/heartbeat" )   // [ { path, headers, body, raw } ], body parsed from JSON, raw as sent
  *   stub.stop()
  */
 class {
@@ -30,7 +30,7 @@ class {
 					headers[ name ] = exchange.getRequestHeaders().getFirst( name )
 				}
 				var sent = createObject( "java", "java.lang.String" ).init( exchange.getRequestBody().readAllBytes(), "UTF-8" )
-				seen.add( { path: path, headers: headers, body: isJSON( sent ) ? jsonDeserialize( sent ) : sent } )
+				seen.add( { path: path, headers: headers, body: isJSON( sent ) ? jsonDeserialize( sent ) : sent, raw: sent } )
 				var answer = { status: 404 }
 				var queue = answers.get( path )
 				if ( !isNull( queue ) ) {

@@ -22,12 +22,13 @@ class {
 			if ( !len( target ) ) {
 				variables.reason = "no collectorUrl is set"
 			} else if ( find( "${", target ) ) {
-				variables.reason = "collectorUrl is an unresolved placeholder (#arguments.settings.collectorUrl#); is the environment variable set?"
+				variables.reason = "collectorUrl still has an unresolved ${...} placeholder in it; is the environment variable set?"
 			} else if ( left( target, 7 ) != "http://" && left( target, 8 ) != "https://" ) {
 				variables.reason = "collectorUrl is not an http(s) URL"
 			}
 		}
 		variables.active = !len( variables.reason )
+		variables.collector = describeTarget( arguments.settings.collectorUrl ?: "" )
 		variables.clock = createObject( "java", "java.lang.System" )
 		variables.closing = createObject( "java", "java.util.concurrent.atomic.AtomicBoolean" ).init( false )
 		if ( variables.active ) {
@@ -55,6 +56,19 @@ class {
 
 	string function inactiveReason() {
 		return variables.reason
+	}
+
+	/** The collector as it is safe to log: no credentials and no query string. */
+	string function target() {
+		return variables.collector.shown
+	}
+
+	/** Things about the configuration worth a WARN line at load. */
+	array function warnings() {
+		if ( variables.active && variables.collector.scheme == "http" && !variables.collector.isLocal ) {
+			return [ "collectorUrl is http://, so the API key and everything reported cross the network unencrypted. Use https:// unless the collector is on a private network." ]
+		}
+		return []
 	}
 
 	struct function state() {
@@ -198,6 +212,23 @@ class {
 			variables.metrics.record( arguments.route, max( arguments.durationMs, 0 ), arguments.isError )
 		} catch ( any e ) {
 		}
+	}
+
+	private struct function describeTarget( any collectorUrl ) {
+		var out = { shown: "", scheme: "", isLocal: false }
+		try {
+			var parsed = createObject( "java", "java.net.URI" ).create( trim( toString( arguments.collectorUrl ) ) )
+			var host = toString( parsed.getHost() ?: "" )
+			if ( !len( host ) ) {
+				return out
+			}
+			out.scheme = lCase( toString( parsed.getScheme() ?: "" ) )
+			out.shown = out.scheme & "://" & host & ( parsed.getPort() > 0 ? ":" & parsed.getPort() : "" ) & toString( parsed.getRawPath() ?: "" )
+			var plain = lCase( host )
+			out.isLocal = plain == "localhost" || plain == "[::1]" || left( plain, 4 ) == "127."
+		} catch ( any e ) {
+		}
+		return out
 	}
 
 	private void function complain( required string what, required any e ) {

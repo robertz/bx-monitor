@@ -5,7 +5,7 @@ class extends="testbox.system.BaseSpec" {
 	variables.HEARTBEAT = "/api/v1/heartbeat"
 	variables.DEREGISTER = "/api/v1/deregister"
 
-	function build( struct overrides = {} ) {
+	function build( struct overrides = {}, struct replace = {} ) {
 		var settings = {
 			collectorUrl          : variables.stub.baseUrl(),
 			apiKey                : "k",
@@ -35,6 +35,7 @@ class extends="testbox.system.BaseSpec" {
 		parts.errors = new bxModules.bxMonitor.models.ErrorBuffer( settings, new bxModules.bxMonitor.models.Redactor( settings ) )
 		parts.checks = new bxModules.bxMonitor.models.Checks( settings )
 		parts.transport = new bxModules.bxMonitor.models.Transport( settings )
+		parts.append( arguments.replace, true )
 		parts.reporter = new bxModules.bxMonitor.models.Reporter(
 			settings  = settings,
 			identity  = parts.identity,
@@ -92,7 +93,7 @@ class extends="testbox.system.BaseSpec" {
 					expect( len( body.runtime.os ) ).toBeGT( 0 )
 					expect( [ "miniserver", "commandbox", "cli", "servlet", "lambda", "unknown" ] ).toInclude( body.runtime.runtimeType )
 					expect( body.modules ).toBeArray()
-					expect( body.modules.filter( ( module ) => module.name == "bxMonitor" )[ 1 ].version ).toBe( "0.1.0" )
+					expect( body.modules.filter( ( module ) => compare( module.name, "bx-monitor" ) == 0 )[ 1 ].version ).toBe( "0.1.0" )
 					expect( body.startedAt ).toMatch( "^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$" )
 					expect( body.agentVersion ).toBe( "0.1.0" )
 					expect( parts.reporter.state().registered ).toBeTrue()
@@ -264,6 +265,67 @@ class extends="testbox.system.BaseSpec" {
 					expect( parts.reporter.state().failures ).toBe( 0 )
 				} )
 
+				it( "a 400 on a heartbeat gives up that interval's errors and request stats, and counts the errors", () => {
+					stub.respond( HEARTBEAT, [ { status: 400, body: '{"error":"errors[0].type is required"}' }, { status: 204 } ] )
+					var parts = build()
+					parts.reporter.cycle()
+					parts.metrics.record( "GET /a", 10 )
+					parts.errors.capture( { type: "a", message: "one" } )
+					parts.errors.capture( { type: "a", message: "two" } )
+					expect( parts.reporter.cycle() ).toBe( 5000 )
+					expect( parts.errors.size() ).toBe( 0 )
+					expect( parts.log.lines( "warn" ).toList( "|" ) ).toInclude( "400" )
+					expect( parts.reporter.cycle() ).toBe( 30000 )
+					var body = heartbeats()[ 2 ].body
+					expect( body.errors ).toBeEmpty()
+					expect( body.droppedErrors ).toBe( 2 )
+					expect( body.keyExists( "requests" ) ).toBeFalse()
+				} )
+
+				it( "a 429 or a 408 keeps the errors for the next attempt", () => {
+					stub.respond( HEARTBEAT, [ { status: 429 }, { status: 408 }, { status: 204 } ] )
+					var parts = build()
+					parts.reporter.cycle()
+					parts.errors.capture( { type: "a", message: "kept" } )
+					parts.reporter.cycle()
+					expect( parts.errors.size() ).toBe( 1 )
+					parts.reporter.cycle()
+					expect( parts.errors.size() ).toBe( 1 )
+					parts.reporter.cycle()
+					expect( heartbeats()[ 3 ].body.errors.len() ).toBe( 1 )
+				} )
+
+				it( "puts back what it took when building the heartbeat fails", () => {
+					var parts = build( {}, { checks: new tests.helpers.FlakyChecks( 1 ) } )
+					parts.reporter.cycle()
+					parts.metrics.record( "GET /a", 10 )
+					parts.errors.capture( { type: "a", message: "kept" } )
+					expect( parts.reporter.cycle() ).toBe( 5000 )
+					expect( heartbeats() ).toBeEmpty()
+					expect( parts.errors.size() ).toBe( 1 )
+					parts.reporter.cycle()
+					var body = heartbeats()[ 1 ].body
+					expect( body.errors[ 1 ].message ).toBe( "kept" )
+					expect( body.requests.count ).toBe( 1 )
+				} )
+
+				it( "stops putting it back after three failures in a row, and counts the errors", () => {
+					var parts = build( {}, { checks: new tests.helpers.FlakyChecks( 3 ) } )
+					parts.reporter.cycle()
+					parts.metrics.record( "GET /a", 10 )
+					parts.errors.capture( { type: "a", message: "poison" } )
+					parts.reporter.cycle()
+					parts.reporter.cycle()
+					expect( parts.errors.size() ).toBe( 1 )
+					parts.reporter.cycle()
+					expect( parts.errors.size() ).toBe( 0 )
+					parts.reporter.cycle()
+					var body = heartbeats()[ 1 ].body
+					expect( body.errors ).toBeEmpty()
+					expect( body.droppedErrors ).toBe( 1 )
+					expect( body.keyExists( "requests" ) ).toBeFalse()
+				} )
+
 				it( "starts the backoff again from 5 s after a success", () => {
 					stub.respond( HEARTBEAT, [ { status: 500 }, { status: 500 }, { status: 204 }, { status: 500 } ] )
 					var parts = build()
@@ -350,6 +412,31 @@ class extends="testbox.system.BaseSpec" {
 
 			} )
 
+			describe( "on the wire", () => {
+
+				it( "spells every key the way the protocol does", () => {
+					stub.respond( HEARTBEAT, [ { status: 204 } ] )
+					var parts = build( { diskPaths: [ "/" ] } )
+					parts.reporter.cycle()
+					parts.metrics.record( "GET /a", 10 )
+					parts.errors.capture( { type: "a", message: "m" }, { route: "GET /a" } )
+					parts.reporter.cycle()
+					parts.reporter.deregister()
+					var sent = {
+						"#REGISTER#"   : [ "protocolVersion", "agentId", "name", "environment", "tags", "host", "runtime", "boxlangVersion", "javaVersion", "os", "runtimeType", "modules", "version", "startedAt", "agentVersion" ],
+						"#HEARTBEAT#"  : [ "protocolVersion", "agentId", "sentAt", "uptimeSec", "status", "jvm", "heapUsedBytes", "heapMaxBytes", "nonHeapUsedBytes", "threadCount", "checks", "name", "latencyMs", "detail", "requests", "count", "errorCount", "p50Ms", "p95Ms", "byRoute", "route", "errors", "occurredAt", "fingerprint", "type", "message", "stackTrace", "context", "droppedErrors" ],
+						"#DEREGISTER#" : [ "protocolVersion", "agentId", "reason" ]
+					}
+					for ( var path in sent ) {
+						var raw = stub.received( path )[ 1 ].raw
+						for ( var key in sent[ path ] ) {
+							expect( find( '"#key#"', raw ) ).toBeGT( 0, "#path# should carry #key# in exactly that case" )
+						}
+					}
+				} )
+
+			} )
+
 			describe( "deregister", () => {
 
 				it( "posts the reason", () => {
@@ -421,6 +508,41 @@ class extends="testbox.system.BaseSpec" {
 					expect( heartbeats().len() ).toBe( 1 )
 					expect( stub.received( DEREGISTER ).len() ).toBe( 1 )
 					expect( parts.reporter.state().registered ).toBeFalse()
+				} )
+
+				it( "takes the time a cycle took off the wait, down to a second", () => {
+					var reporter = build().reporter
+					expect( reporter.nextWait( 30000, 1200 ) ).toBe( 28800 )
+					expect( reporter.nextWait( 5000, 9000 ) ).toBe( 1000 )
+					expect( reporter.nextWait( 5000, 0 ) ).toBe( 5000 )
+				} )
+
+				it( "is no longer running when its thread is interrupted", () => {
+					var parts = build( {}, { transport: new tests.helpers.InterruptingTransport() } )
+					parts.reporter.start()
+					var waited = 0
+					while ( parts.reporter.state().running && waited < 3000 ) {
+						sleep( 50 )
+						waited += 50
+					}
+					expect( parts.reporter.state().running ).toBeFalse()
+				} )
+
+				it( "can be started again after its thread died", () => {
+					var parts = build( {}, { transport: new tests.helpers.InterruptingTransport() } )
+					parts.reporter.start()
+					var waited = 0
+					while ( parts.reporter.state().running && waited < 3000 ) {
+						sleep( 50 )
+						waited += 50
+					}
+					parts.reporter.start()
+					waited = 0
+					while ( parts.transport.calls() < 2 && waited < 3000 ) {
+						sleep( 50 )
+						waited += 50
+					}
+					expect( parts.transport.calls() ).toBe( 2 )
 				} )
 
 				it( "stop() without start() is harmless", () => {

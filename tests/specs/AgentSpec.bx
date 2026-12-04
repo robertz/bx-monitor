@@ -53,6 +53,12 @@ class extends="testbox.system.BaseSpec" {
 					expect( make( { collectorUrl: "HTTPS://monitor.example.com" } ).isActive() ).toBeTrue()
 				} )
 
+				it( "does not repeat an unresolved collectorUrl in its reason", () => {
+					var reason = make( { collectorUrl: "https://ops:hunter2@${env.MONITOR_HOST}" } ).inactiveReason()
+					expect( reason ).toInclude( "collectorUrl" )
+					expect( reason ).notToInclude( "hunter2" )
+				} )
+
 				it( "is inactive when enabled is false", () => {
 					expect( make( { enabled: false } ).isActive() ).toBeFalse()
 				} )
@@ -83,6 +89,22 @@ class extends="testbox.system.BaseSpec" {
 
 				it( "is active with a collectorUrl", () => {
 					expect( make().isActive() ).toBeTrue()
+				} )
+
+				it( "names its target without credentials or a query string", () => {
+					expect( make( { collectorUrl: "https://ops:hunter2@monitor.example.com:8443/in/?key=abc123" } ).target() ).toBe( "https://monitor.example.com:8443/in/" )
+					expect( make( { collectorUrl: "https://monitor.example.com" } ).target() ).toBe( "https://monitor.example.com" )
+					expect( make( { collectorUrl: "" } ).target() ).toBe( "" )
+				} )
+
+				it( "warns when collectorUrl is plain http to another machine", () => {
+					expect( make( { collectorUrl: "http://monitor.example.com" } ).warnings().len() ).toBe( 1 )
+					expect( make( { collectorUrl: "http://monitor.example.com" } ).warnings()[ 1 ] ).toInclude( "http://" )
+					expect( make( { collectorUrl: "https://monitor.example.com" } ).warnings() ).toBeEmpty()
+					expect( make( { collectorUrl: "http://127.0.0.1:8080" } ).warnings() ).toBeEmpty()
+					expect( make( { collectorUrl: "http://localhost:8080" } ).warnings() ).toBeEmpty()
+					expect( make( { collectorUrl: "http://[::1]:8080" } ).warnings() ).toBeEmpty()
+					expect( make( { enabled: false, collectorUrl: "http://monitor.example.com" } ).warnings() ).toBeEmpty()
 				} )
 
 				it( "times a request between requestStarted and requestEnded", () => {

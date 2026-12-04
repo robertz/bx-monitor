@@ -13,6 +13,8 @@ class {
 		BACKOFF_CAP_MS     = 300000
 		DEREGISTER_TIMEOUT = 2000
 		STOP_WAIT_MS       = 1000
+		MIN_WAIT_MS        = 1000
+		MAX_BUILD_FAILURES = 3
 		MIN_INTERVAL_SEC   = 5
 		MAX_INTERVAL_SEC   = 3600
 	}
@@ -44,7 +46,8 @@ class {
 		variables.halted = createObject( "java", "java.util.concurrent.atomic.AtomicBoolean" ).init( false )
 		variables.stopSignal = javacast( "null", "" )
 		variables.loopEnded = javacast( "null", "" )
-		variables.executorName = "bx-monitor-" & createUUID()
+		variables.buildFailures = 0
+		variables.executorName = ""
 		return this
 	}
 
@@ -69,18 +72,29 @@ class {
 		variables.loopEnded = ended
 		var running = variables.running
 		var unit = createObject( "java", "java.util.concurrent.TimeUnit" ).MILLISECONDS
+		var clock = createObject( "java", "java.lang.System" )
+		retireExecutor()
+		variables.executorName = "bx-monitor-" & createUUID()
 		runAsync( () => {
 			try {
 				while ( running.get() ) {
-					var waitMs = cycle()
+					var began = clock.nanoTime()
+					var waitMs = nextWait( cycle(), ( clock.nanoTime() - began ) / 1000000 )
 					if ( signal.await( javacast( "long", waitMs ), unit ) ) {
 						break
 					}
 				}
 			} finally {
+				// also when the thread was interrupted: state() must not go on saying it runs
+				running.set( false )
 				ended.countDown()
 			}
 		}, executorNew( variables.executorName, "single" ) )
+	}
+
+	/** The wait after a cycle, less the time the cycle itself took, so heartbeats keep to the interval. */
+	numeric function nextWait( required numeric waitMs, required numeric elapsedMs ) {
+		return max( int( arguments.waitMs - arguments.elapsedMs ), static.MIN_WAIT_MS )
 	}
 
 	/**
@@ -90,15 +104,15 @@ class {
 	 */
 	void function stop() {
 		variables.halted.set( true )
-		if ( !variables.running.compareAndSet( true, false ) ) {
-			return
-		}
+		variables.running.set( false )
 		try {
-			variables.stopSignal.countDown()
-			variables.loopEnded.await( javacast( "long", static.STOP_WAIT_MS ), createObject( "java", "java.util.concurrent.TimeUnit" ).MILLISECONDS )
-			executorShutdown( variables.executorName )
+			if ( !isNull( variables.stopSignal ) ) {
+				variables.stopSignal.countDown()
+				variables.loopEnded.await( javacast( "long", static.STOP_WAIT_MS ), createObject( "java", "java.util.concurrent.TimeUnit" ).MILLISECONDS )
+			}
 		} catch ( any e ) {
 		}
+		retireExecutor()
 	}
 
 	/** Best effort, 2 s at most. Only when the collector knows this agent. */
@@ -128,7 +142,7 @@ class {
 		var modules = []
 		var installed = getModuleList()
 		for ( var name in installed ) {
-			modules.append( { "name": name, "version": toString( installed[ name ].version ?: "" ) } )
+			modules.append( { "name": moduleSlug( name, installed[ name ] ), "version": toString( installed[ name ].version ?: "" ) } )
 		}
 		return {
 			"protocolVersion" : static.PROTOCOL_VERSION,
@@ -179,13 +193,38 @@ class {
 	private numeric function heartbeat() {
 		var rawMetrics = variables.metrics.take()
 		var drained = variables.errors.drain()
+		try {
+			var wait = deliver( rawMetrics ?: javacast( "null", "" ), drained )
+			variables.buildFailures = 0
+			return wait
+		} catch ( any e ) {
+			variables.buildFailures++
+			if ( variables.buildFailures < static.MAX_BUILD_FAILURES ) {
+				if ( !isNull( rawMetrics ) ) {
+					variables.metrics.merge( rawMetrics )
+				}
+				variables.errors.restore( drained.errors, drained.dropped )
+			} else {
+				// the same data has failed three times: it may be what breaks the heartbeat
+				variables.buildFailures = 0
+				variables.errors.restore( [], drained.dropped + drained.errors.len() )
+			}
+			rethrow
+		}
+	}
+
+	private numeric function deliver( any rawMetrics, required struct drained ) {
+		var drained = arguments.drained
+		var rawMetrics = arguments.rawMetrics ?: javacast( "null", "" )
+		var heartbeatAnswered = true
 		var payload = buildHeartbeat( rawMetrics ?: javacast( "null", "" ), drained, variables.checks.run() )
 		var response = send( "/api/v1/heartbeat", payload )
 
 		if ( response.status == 409 ) {
 			variables.registered = false
 			response = register()
-			if ( isAccepted( response ) ) {
+			heartbeatAnswered = isAccepted( response )
+			if ( heartbeatAnswered ) {
 				response = send( "/api/v1/heartbeat", payload )
 			}
 		}
@@ -203,7 +242,11 @@ class {
 			response = send( "/api/v1/heartbeat", payload )
 		}
 
-		if ( !isAccepted( response ) ) {
+		if ( heartbeatAnswered && isRejection( response ) ) {
+			// the collector will say the same to the same payload, so sending it again only blocks what comes after
+			variables.errors.restore( [], drained.dropped + drained.errors.len() )
+			say( "warn", "bx-monitor: the collector rejected a heartbeat (status #response.status#: #left( response.body, 200 )#). Its #drained.errors.len()# error(s) and request stats were discarded." )
+		} else if ( !isAccepted( response ) ) {
 			if ( !isNull( rawMetrics ) ) {
 				variables.metrics.merge( rawMetrics )
 			}
@@ -249,6 +292,12 @@ class {
 		return min( static.BACKOFF_BASE_MS * ( 2 ^ min( variables.failures - 1, 20 ) ), static.BACKOFF_CAP_MS )
 	}
 
+	/** A 4xx that says the payload itself is wrong, as opposed to the ones the protocol names or that pass with time. */
+	private boolean function isRejection( required struct response ) {
+		var status = arguments.response.status
+		return status >= 400 && status < 500 && ![ 401, 408, 409, 413, 426, 429 ].contains( status )
+	}
+
 	private boolean function isAccepted( required struct response ) {
 		return arguments.response.status >= 200 && arguments.response.status < 300
 	}
@@ -264,6 +313,36 @@ class {
 			}
 			if ( parsed.heartbeatIntervalSec >= static.MIN_INTERVAL_SEC && parsed.heartbeatIntervalSec <= static.MAX_INTERVAL_SEC ) {
 				variables.intervalSec = int( parsed.heartbeatIntervalSec )
+			}
+		} catch ( any e ) {
+		}
+	}
+
+	/** The name it is installed under (bx-mysql), which is what people know it by; the runtime's own name for it is its mapping. */
+	private string function moduleSlug( required string name, required any record ) {
+		try {
+			var home = toString( arguments.record.physicalPath ?: "" )
+			if ( len( home ) ) {
+				var descriptor = home & "/box.json"
+				if ( fileExists( descriptor ) ) {
+					var slug = jsonDeserialize( fileRead( descriptor ) ).slug ?: ""
+					if ( isSimpleValue( slug ) && len( trim( slug ) ) ) {
+						return trim( slug )
+					}
+				}
+				return listLast( home, "/\" )
+			}
+		} catch ( any e ) {
+		}
+		return arguments.name
+	}
+
+	private void function retireExecutor() {
+		try {
+			if ( len( variables.executorName ) ) {
+				var name = variables.executorName
+				variables.executorName = ""
+				executorShutdown( name )
 			}
 		} catch ( any e ) {
 		}

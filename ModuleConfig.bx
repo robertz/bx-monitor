@@ -58,7 +58,10 @@ class {
 			var agent = new bxModules.bxMonitor.models.Agent( moduleRecord.settings, log, this.version )
 			server.bxMonitorAgent = agent
 			if ( agent.isActive() ) {
-				log.info( "bx-monitor will report to #moduleRecord.settings.collectorUrl#" )
+				log.info( "bx-monitor will report to #agent.target()#" )
+				for ( var warning in agent.warnings() ) {
+					log.warn( "bx-monitor: #warning#" )
+				}
 			} else {
 				log.info( "bx-monitor is disabled: #agent.inactiveReason()#" )
 			}

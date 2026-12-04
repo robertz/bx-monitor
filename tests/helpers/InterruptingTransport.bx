@@ -1,0 +1,22 @@
+/** Stands in for Transport: every post fails and leaves the calling thread interrupted. */
+class {
+
+	function init() {
+		variables.posts = createObject( "java", "java.util.concurrent.atomic.AtomicInteger" ).init( 0 )
+		return this
+	}
+
+	numeric function calls() {
+		return variables.posts.get()
+	}
+
+	struct function post( required string path, required struct payload, any timeoutMs ) {
+		variables.posts.incrementAndGet()
+		createObject( "java", "java.lang.Thread" ).currentThread().interrupt()
+		return { status: 0, body: "", error: "interrupted" }
+	}
+
+	void function shutdown() {
+	}
+
+}

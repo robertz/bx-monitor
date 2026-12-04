@@ -1,0 +1,103 @@
+/**
+ * The listeners for the runtime's own events, called the way the runtime
+ * calls them. The specs run on the CLI, where there is no web request.
+ */
+class extends="testbox.system.BaseSpec" {
+
+	function heartbeat() {
+		variables.agent.reporter().cycle()
+		variables.agent.reporter().cycle()
+		return variables.stub.received( "/api/v1/heartbeat" ).last().body
+	}
+
+	function run() {
+
+		describe( "Runtime event listeners", () => {
+
+			beforeEach( () => {
+				variables.stub = new tests.helpers.StubCollector()
+				variables.folder = getTempDirectory() & "bx-monitor-spec-" & createUUID()
+				directoryCreate( variables.folder )
+				var settings = duplicate( getModuleInfo( "bxMonitor" ).settings )
+				settings.collectorUrl = variables.stub.baseUrl()
+				settings.apiKey = "k"
+				settings.serverName = "spec-server"
+				settings.timeoutMs = 1000
+				settings.agentIdFile = variables.folder & "/agent-id"
+				variables.agent = new bxModules.bxMonitor.models.Agent( settings, new tests.helpers.FakeLog() )
+				variables.hadAgent = server.keyExists( "bxMonitorAgent" )
+				if ( variables.hadAgent ) {
+					variables.previousAgent = server.bxMonitorAgent
+				}
+				server.bxMonitorAgent = variables.agent
+				variables.requests = new bxModules.bxMonitor.interceptors.RequestListener()
+				variables.errors = new bxModules.bxMonitor.interceptors.ErrorListener()
+				variables.runtime = new bxModules.bxMonitor.interceptors.RuntimeListener()
+			} )
+
+			afterEach( () => {
+				if ( variables.hadAgent ) {
+					server.bxMonitorAgent = variables.previousAgent
+				} else {
+					server.delete( "bxMonitorAgent" )
+				}
+				variables.agent.shutdown()
+				variables.stub.stop()
+				directoryDelete( variables.folder, true )
+			} )
+
+			it( "onRuntimeStart starts the reporter", () => {
+				variables.runtime.onRuntimeStart( {} )
+				var waited = 0
+				while ( !variables.agent.state().registered && waited < 3000 ) {
+					sleep( 50 )
+					waited += 50
+				}
+				expect( variables.agent.state() ).toBe( { active: true, running: true, registered: true } )
+			} )
+
+			it( "does not count a CLI script's request events as a request", () => {
+				variables.requests.onRequestStart( {} )
+				variables.requests.onRequestEnd( {} )
+				expect( heartbeat().keyExists( "requests" ) ).toBeFalse()
+			} )
+
+			it( "onError captures the exception the runtime passes and counts the request as failed", () => {
+				variables.agent.requestStarted()
+				variables.errors.onError( { args: [ { type: "Demo.Failure", message: "boom password=hunter2" } ] } )
+				variables.requests.onRequestEnd( {} )
+				var beat = heartbeat()
+				expect( beat.errors.len() ).toBe( 1 )
+				expect( beat.errors[ 1 ].type ).toBe( "Demo.Failure" )
+				expect( beat.errors[ 1 ].message ).toBe( "boom password=[redacted]" )
+				expect( beat.requests.count ).toBe( 1 )
+				expect( beat.requests.errorCount ).toBe( 1 )
+			} )
+
+			it( "onError without an exception still counts the request as failed", () => {
+				variables.agent.requestStarted()
+				variables.errors.onError( {} )
+				var beat = heartbeat()
+				expect( beat.errors ).toBeEmpty()
+				expect( beat.requests.errorCount ).toBe( 1 )
+			} )
+
+			it( "every listener is a no-op, and never throws, with no agent in the server scope", () => {
+				server.delete( "bxMonitorAgent" )
+				variables.runtime.onRuntimeStart( {} )
+				variables.requests.onRequestStart( {} )
+				variables.requests.onRequestEnd( {} )
+				variables.requests.onExpressRequestEnd( { method: "GET", route: "GET /a", status: 200, durationMs: 1 } )
+				variables.errors.onError( { args: [ { message: "x" } ] } )
+				variables.errors.onExpressError( { exception: { message: "x" }, method: "GET", route: "GET /a" } )
+				server.bxMonitorAgent = variables.agent
+				var beat = heartbeat()
+				expect( beat.errors ).toBeEmpty()
+				expect( beat.keyExists( "requests" ) ).toBeFalse()
+			} )
+
+		} )
+
+	}
+
+}

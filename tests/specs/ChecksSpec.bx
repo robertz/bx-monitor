@@ -156,6 +156,12 @@ class extends="testbox.system.BaseSpec" {
 				expect( len( result.detail ) ).toBeGT( 0 )
 			} )
 
+			it( "says where a datasource has to be defined when it cannot see one", () => {
+				var detail = make( { datasources: [ "noSuchDatasource" ] } ).run()[ 1 ].detail
+				expect( detail ).toInclude( "boxlang.json" )
+				expect( detail ).toInclude( "Application.bx" )
+			} )
+
 			it( "lists built-in checks before custom ones", () => {
 				make( { diskPaths: [ getTempDirectory() ] } ).register( "custom", () => { return { status: "ok" } } )
 				var names = variables.checks.run().map( ( result ) => result.name )

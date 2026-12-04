@@ -115,7 +115,15 @@ class {
 		var target = arguments.datasourceName
 		var statement = arguments.sql
 		return () => {
-			queryExecute( statement, [], { datasource: target } )
+			try {
+				queryExecute( statement, [], { datasource: target } )
+			} catch ( any e ) {
+				// checks run outside any application, so a datasource that only an Application.bx defines does not exist here
+				if ( ( e.message ?: "" ) contains "not found" ) {
+					return { status: "down", detail: "no datasource named #target# is visible to bx-monitor. It can only check datasources defined in boxlang.json, not ones defined in an Application.bx." }
+				}
+				rethrow
+			}
 			return { status: "ok", detail: "" }
 		}
 	}

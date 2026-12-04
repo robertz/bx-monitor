@@ -53,14 +53,14 @@ Use `${env.NAME}` or `${env.NAME:default}` with a non-empty default. BoxLang 1.1
 | Setting | Default | What it does |
 |---|---|---|
 | `enabled` | `true` | `false` makes the module inert. |
-| `collectorUrl` | `""` | Base URL of your collector, for example `https://monitor.example.com`. A path prefix is kept. Empty, unresolved or not `http(s)` means inert. |
+| `collectorUrl` | `""` | Base URL of your collector, for example `https://monitor.example.com`. A path prefix is kept. Empty, unresolved or not `http(s)` means inert. Plain `http://` to anything but this machine logs a warning at load: the key and the data would cross the network unencrypted. |
 | `apiKey` | `""` | Sent as `Authorization: Bearer <apiKey>`. |
 | `serverName` | `""` | Name shown by the collector. Empty means the host name. |
 | `environment` | `"production"` | Free text. |
 | `tags` | `[]` | Free text labels. |
 | `heartbeatIntervalSec` | `30` | Used until the collector's register response sets its own. 5 to 3600 seconds from either; anything else means 30. |
 | `timeoutMs` | `5000` | Connect and read timeout for a call to the collector; a call is abandoned outright after twice this. 250 to 120000; anything unusable means 5000. |
-| `datasources` | `[]` | Datasource names to ping before each heartbeat. |
+| `datasources` | `[]` | Names of datasources defined in `boxlang.json` to ping before each heartbeat. |
 | `datasourceCheckSql` | `"SELECT 1"` | The ping. |
 | `diskPaths` | `[]` | Paths whose free space is checked. |
 | `diskDegradedPct` | `10` | Below this percentage free the check is `degraded`. |
@@ -151,6 +151,16 @@ monitorRegisterCheck( "queue", () => {
 
 The function returns `{ status: "ok" | "degraded" | "down", detail: "" }`. A check that throws, returns anything else, or runs past `checkTimeoutMs` is reported `down`. A check that is still running from the previous heartbeat is not started again. The heartbeat's overall `status` is the worst check; with no checks it is `ok`.
 
+Checks run on a background thread, outside your application, so a datasource that only your `Application.bx` defines can't be found there by name, neither by `datasources` nor by a check of your own. Hand the check the definition instead:
+
+```js
+var definition = getApplicationMetadata().datasources.main
+monitorRegisterCheck( "datasource:main", () => {
+	queryExecute( "SELECT 1", [], { datasource: definition } )
+	return { status: "ok", detail: "" }
+} )
+```
+
 ## Reporting an error you caught
 
 Unhandled request errors are captured automatically. For one you handled yourself:
@@ -217,8 +227,9 @@ On an ephemeral filesystem that is writable (most containers), the file is writt
 - p50 and p95 are the upper bound of a histogram bucket (a 12 ms request reports as 15 ms), not exact values.
 - Without BoxExpress's events, a route is the HTTP method and script path (`GET /index.bxm`), so an app that puts ids in the path produces many routes; the route cap keeps that bounded.
 - A request for a missing template raises `onError` in BoxLang, so it is counted and reported as an error.
-- Datasource checks run on a background thread, outside any application. Datasources defined in `boxlang.json` are checked; ones defined only in an `Application.bx` have not been verified to be visible there.
-- An answer from the collector other than the ones the protocol names (a `400`, say) is treated like an unreachable collector and retried with backoff.
+- Datasource checks run on a background thread, outside any application, so only datasources defined in `boxlang.json` can be checked. One defined only in an `Application.bx` reports `down` with a detail saying so (checked on MiniServer). See [Checks](#checks) for how to check one of those.
+- A `4xx` the protocol doesn't name (a `400`, say) means the collector will never take that heartbeat, so its errors and request stats are discarded, the errors are counted in the next `droppedErrors`, and a WARN line carries the collector's answer. `408`, `429` and `5xx` are retried with the data kept.
+- If building a heartbeat fails, what was taken from the buffers is put back; after three failures in a row it is discarded instead, in case that data is the cause.
 - A short CLI script registers on every run. Set `enabled` to `false` for CLI use if that is noise.
 - `runtimeType` is `miniserver`, `commandbox`, `cli`, `servlet`, `lambda` or `unknown`. Only `miniserver` and `cli` have been checked on a real runtime.
 - CommandBox, servlet containers and Lambda have not been tested.

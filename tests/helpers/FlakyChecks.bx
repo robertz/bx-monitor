@@ -1,0 +1,24 @@
+/** Stands in for Checks: run() throws the first `failures` times it is called. */
+class {
+
+	function init( numeric failures = 1 ) {
+		variables.left = arguments.failures
+		return this
+	}
+
+	array function run() {
+		if ( variables.left > 0 ) {
+			variables.left--
+			throw( type = "Spec.Checks", message = "checks blew up" )
+		}
+		return []
+	}
+
+	string function worst( required array results ) {
+		return "ok"
+	}
+
+	void function shutdown() {
+	}
+
+}
