@@ -93,7 +93,7 @@ class extends="testbox.system.BaseSpec" {
 					expect( len( body.runtime.os ) ).toBeGT( 0 )
 					expect( [ "miniserver", "commandbox", "cli", "servlet", "lambda", "unknown" ] ).toInclude( body.runtime.runtimeType )
 					expect( body.modules ).toBeArray()
-					expect( body.modules.filter( ( module ) => compare( module.name, "bx-monitor" ) == 0 )[ 1 ].version ).toBe( "0.1.0" )
+					expect( body.modules.filter( ( module ) => compare( module.name, "bx-monitor" ) == 0 )[ 1 ].version ).toBe( getModuleInfo( "bxMonitor" ).version )
 					expect( body.startedAt ).toMatch( "^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$" )
 					expect( body.agentVersion ).toBe( "0.1.0" )
 					expect( parts.reporter.state().registered ).toBeTrue()
