@@ -12,6 +12,11 @@
         "errors",
         "self-hosted"
     ],
+    "homepage":"https://github.com/robertz/bx-monitor",
+    "repository":{
+        "type":"git",
+        "URL":"https://github.com/robertz/bx-monitor"
+    },
     "boxlang":{
         "minimumVersion":"1.19.0",
         "moduleName":"bxMonitor"
@@ -31,6 +36,10 @@
         "testbox":"testbox/",
         "bx-compat-cfml":"test-modules/bx-compat-cfml/"
     },
+    "scripts":{
+        "preVersion":"!bash scripts/test.sh",
+        "postPublish":"!git push --follow-tags && bash scripts/release.sh"
+    },
     "ignore":[
         "**/.*",
         "tests/**",
@@ -40,6 +49,7 @@
         "run-tests.bxs",
         "setup-tests.bxs",
         "scripts/**",
-        "docs/superpowers/**"
+        "docs/superpowers/**",
+        "**/*.log"
     ]
 }

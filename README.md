@@ -22,7 +22,7 @@ BoxLang 1.19.0 or later. No other dependencies.
 install-bx-module bx-monitor
 ```
 
-or, with CommandBox, `box install bx-monitor`. Until it is published, copy or link this folder into your BoxLang home's `modules` folder as `bx-monitor`.
+or, with CommandBox, `box install bx-monitor`.
 
 Installed but not configured, the module logs one line (`bx-monitor is disabled: no collectorUrl is set`) and does nothing else.
 
