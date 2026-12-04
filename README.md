@@ -211,7 +211,7 @@ A [BoxExpress](https://github.com/robertz/boxlang-express) request never fires t
 - A request is named by its route pattern (`GET /feeds/:id`), never its path, so ids don't multiply routes. One that matched no route (a `404`, a static file, a rate-limit `429`) is `GET <unmatched>`.
 - The duration is the one BoxExpress measured, the same figure as its access log.
 - A request counts as an error when the status sent is 500 or above.
-- Every error BoxExpress announces is captured, including one your error handler turns into a tidy `404`; the request itself is still counted by its status. An error raised after the response went out (a client that hung up mid-download arrives this way) has `responseSent: true` in its context.
+- An error is reported unless the request it belongs to was answered with a `4xx`. A handler that throws a "not found" or a validation error for your error handler to turn into a `404` or a `400` is the app saying no, not the app failing, so nothing is sent for it; the request is still counted, by its status. To report one of those anyway, call `monitorCaptureException()` in the error handler. An error whose request never ends (one thrown in a WebSocket route's `use` middleware) is reported about ten seconds later. An error raised after the response went out (a client that hung up mid-download arrives this way) has `responseSent: true` in its context.
 - WebSocket upgrades and messages announce no request events, so they are not counted.
 
 ## Agent id

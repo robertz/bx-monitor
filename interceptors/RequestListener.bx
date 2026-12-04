@@ -34,11 +34,13 @@ class {
 			if ( !server.keyExists( "bxMonitorAgent" ) || !server.bxMonitorAgent.isActive() ) {
 				return
 			}
+			var status = val( arguments.data.status ?: 0 )
+			server.bxMonitorAgent.requestAnswered( status )
 			var took = arguments.data.durationMs ?: ""
 			if ( !isNumeric( took ) ) {
 				return
 			}
-			server.bxMonitorAgent.recordRequest( expressRoute( arguments.data ), took, val( arguments.data.status ?: 0 ) >= 500 )
+			server.bxMonitorAgent.recordRequest( expressRoute( arguments.data ), took, status >= 500 )
 		} catch ( any e ) {
 		}
 	}

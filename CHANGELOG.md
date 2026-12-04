@@ -1,5 +1,9 @@
 # Changelog
 
+**Unreleased**
+
+- BoxExpress: an error whose request was answered with a `4xx` is no longer reported. The error waits for its request's end event; one whose request never ends is reported after ten seconds.
+
 **0.1.0**
 
 First version.

@@ -4,9 +4,10 @@
  * onRequestEnd, so the request is recorded here too. Only the route and
  * method go into the error's context: no query string, form or headers.
  *
- * BoxExpress announces onExpressError once per request, including for errors
- * an error handler then answers; whether the request counts as failed is left
- * to the status on its end event.
+ * BoxExpress announces onExpressError once per request, before the response,
+ * including for errors an error handler then answers. The error is held until
+ * the request's end event gives the status: one answered with a 4xx is the app
+ * saying no, and is not reported.
  */
 class {
 
@@ -42,8 +43,10 @@ class {
 			}
 			if ( isBoolean( arguments.data.responseSent ?: "" ) && arguments.data.responseSent ) {
 				details[ "responseSent" ] = true
+				server.bxMonitorAgent.captureError( arguments.data.exception, details )
+				return
 			}
-			server.bxMonitorAgent.captureError( arguments.data.exception, details )
+			server.bxMonitorAgent.holdError( arguments.data.exception, details )
 		} catch ( any e ) {
 		}
 	}

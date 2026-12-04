@@ -94,7 +94,7 @@ echo "--- server log"
 cat "$WORK/server.log"
 status=0
 for wanted in "POST /api/v1/register" "POST /api/v1/heartbeat" "POST /api/v1/deregister" \
-	"GET /feeds/:id" "GET /boom" "GET /handled" "GET <unmatched>" "Demo.Failure" "Demo.Missing"; do
+	"GET /feeds/:id" "GET /boom" "GET /handled" "GET <unmatched>" "Demo.Failure"; do
 	if grep -qF "$wanted" "$WORK/collector.log"; then
 		echo "ok: $wanted"
 	else
@@ -102,6 +102,12 @@ for wanted in "POST /api/v1/register" "POST /api/v1/heartbeat" "POST /api/v1/der
 		status=1
 	fi
 done
+if grep -qF "Demo.Missing" "$WORK/collector.log"; then
+	echo "UNWANTED: the error answered with a 404 was reported"
+	status=1
+else
+	echo "ok: the error answered with a 404 was not reported"
+fi
 if grep -q "hunter2\|abc123\|/feeds/1[^0-9]\|secret=" "$WORK/collector.log"; then
 	echo "LEAK: a secret or a raw path reached the collector"
 	status=1

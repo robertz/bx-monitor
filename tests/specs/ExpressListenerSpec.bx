@@ -109,6 +109,7 @@ class extends="testbox.system.BaseSpec" {
 
 			it( "captures the error with the route pattern and the method, redacted", () => {
 				failed()
+				ended( { status: 500 } )
 				var sent = heartbeat().errors
 				expect( sent.len() ).toBe( 1 )
 				expect( sent[ 1 ].type ).toBe( "Demo.Failure" )
@@ -121,6 +122,7 @@ class extends="testbox.system.BaseSpec" {
 
 			it( "takes the method from the event when no route matched", () => {
 				failed( { method: "POST", route: "<unmatched>" } )
+				ended( { method: "POST", route: "<unmatched>", status: 500 } )
 				var context = heartbeat().errors[ 1 ].context
 				expect( context.route ).toBe( "POST <unmatched>" )
 				expect( context.method ).toBe( "POST" )
@@ -133,15 +135,51 @@ class extends="testbox.system.BaseSpec" {
 
 			it( "captures a plain value passed to next( err )", () => {
 				failed( { exception: "out of stock" } )
+				ended( { status: 500 } )
 				expect( heartbeat().errors[ 1 ].message ).toBe( "out of stock" )
 			} )
 
-			it( "leaves the request's error count to the status that was sent", () => {
+			it( "does not report an error the app answered with a 4xx", () => {
+				for ( var status in [ 400, 404, 422, 499 ] ) {
+					failed()
+					ended( { status: status } )
+				}
+				var beat = heartbeat()
+				expect( ( beat.errors ?: [] ).len() ).toBe( 0 )
+				expect( beat.droppedErrors ?: 0 ).toBe( 0 )
+				expect( beat.requests.count ).toBe( 4 )
+				expect( beat.requests.errorCount ).toBe( 0 )
+			} )
+
+			it( "reports an error answered with anything else", () => {
+				for ( var status in [ 500, 503, 200, 302 ] ) {
+					failed()
+					ended( { status: status } )
+				}
+				expect( heartbeat().errors.len() ).toBe( 4 )
+			} )
+
+			it( "decides each request's error by that request's own status", () => {
+				failed()
+				runAsync( () => ended( { status: 404 } ) ).get()
+				ended( { status: 500 } )
+				expect( heartbeat().errors.len() ).toBe( 1 )
+			} )
+
+			it( "does not carry a 4xx over to the next error on the same thread", () => {
 				failed()
 				ended( { status: 404 } )
-				var beat = heartbeat()
-				expect( beat.errors.len() ).toBe( 1 )
-				expect( beat.requests.errorCount ).toBe( 0 )
+				ended( { status: 404 } )
+				failed( { exception: { type: "Demo.Second", message: "second" } } )
+				ended( { status: 500 } )
+				var sent = heartbeat().errors
+				expect( sent.len() ).toBe( 1 )
+				expect( sent[ 1 ].type ).toBe( "Demo.Second" )
+			} )
+
+			it( "reports an error that came after the response without waiting for an end event", () => {
+				failed( { responseSent: true } )
+				expect( variables.agent.buffered().errors ).toBe( 1 )
 			} )
 
 			it( "never throws on an event it cannot read", () => {

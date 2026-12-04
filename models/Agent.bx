@@ -156,6 +156,31 @@ class {
 		}
 	}
 
+	/**
+	 * For a host that announces an error before the response that answers it
+	 * (BoxExpress): the error waits for requestAnswered() on the same thread.
+	 */
+	void function holdError( any exception, any context ) {
+		if ( !variables.active || !variables.captureErrors ) {
+			return
+		}
+		try {
+			variables.errors.hold( threadKey(), arguments.exception ?: javacast( "null", "" ), isNull( arguments.context ) ? {} : arguments.context )
+		} catch ( any e ) {
+		}
+	}
+
+	/** A 4xx is the app turning the request down, not the app failing. */
+	void function requestAnswered( numeric status = 0 ) {
+		if ( !variables.active ) {
+			return
+		}
+		try {
+			variables.errors.settle( threadKey(), arguments.status < 400 || arguments.status > 499 )
+		} catch ( any e ) {
+		}
+	}
+
 	void function registerCheck( any name, any check ) {
 		if ( !variables.active ) {
 			return
@@ -212,6 +237,10 @@ class {
 			variables.metrics.record( arguments.route, max( arguments.durationMs, 0 ), arguments.isError )
 		} catch ( any e ) {
 		}
+	}
+
+	private string function threadKey() {
+		return toString( createObject( "java", "java.lang.Thread" ).currentThread().threadId() )
 	}
 
 	private struct function describeTarget( any collectorUrl ) {

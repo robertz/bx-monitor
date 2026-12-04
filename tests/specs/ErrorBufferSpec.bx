@@ -20,6 +20,60 @@ class extends="testbox.system.BaseSpec" {
 
 		describe( "ErrorBuffer", () => {
 
+			describe( "errors held for their request's outcome", () => {
+
+				it( "queues a held error when it is kept", () => {
+					var buffer = make()
+					buffer.hold( "t1", { message: "a" } )
+					expect( buffer.size() ).toBe( 0 )
+					buffer.settle( "t1", true )
+					expect( messages( buffer.drain().errors ) ).toBe( [ "a" ] )
+				} )
+
+				it( "forgets a held error that is not kept, without counting it as dropped", () => {
+					var buffer = make()
+					buffer.hold( "t1", { message: "a" } )
+					buffer.settle( "t1", false )
+					buffer.releaseStale( 0 )
+					var drained = buffer.drain()
+					expect( drained.errors.len() ).toBe( 0 )
+					expect( drained.dropped ).toBe( 0 )
+				} )
+
+				it( "reports a held error nobody settled once it has waited long enough", () => {
+					var buffer = make()
+					buffer.hold( "t1", { message: "a" } )
+					buffer.releaseStale( 60000 )
+					expect( buffer.size() ).toBe( 0 )
+					buffer.releaseStale( 0 )
+					expect( messages( buffer.drain().errors ) ).toBe( [ "a" ] )
+				} )
+
+				it( "keeps the earlier error when the same key holds a second", () => {
+					var buffer = make()
+					buffer.hold( "t1", { message: "a" } )
+					buffer.hold( "t1", { message: "b" } )
+					buffer.settle( "t1", true )
+					expect( messages( buffer.drain().errors ) ).toBe( [ "a", "b" ] )
+				} )
+
+				it( "never holds more than maxBufferedErrors", () => {
+					var buffer = make( { maxBufferedErrors: 2 } )
+					buffer.hold( "t1", { message: "a" } )
+					buffer.hold( "t2", { message: "b" } )
+					buffer.hold( "t3", { message: "c" } )
+					expect( buffer.held() ).toBe( 2 )
+					expect( buffer.size() ).toBe( 1 )
+				} )
+
+				it( "does nothing when asked to settle a key it does not hold", () => {
+					var buffer = make()
+					buffer.settle( "nobody", true )
+					expect( buffer.drain().errors.len() ).toBe( 0 )
+				} )
+
+			} )
+
 			describe( "the bound", () => {
 
 				it( "keeps at most maxBufferedErrors, dropping the oldest and counting them", () => {
