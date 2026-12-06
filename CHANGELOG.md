@@ -1,6 +1,6 @@
 # Changelog
 
-**Unreleased**
+**0.3.0**
 
 - Slowest requests: a request slower than `slowRequestMs` (1000) is listed by itself, with its status and database time.
 - Requests in flight: each heartbeat says how many requests are running and the route and age of the oldest.
