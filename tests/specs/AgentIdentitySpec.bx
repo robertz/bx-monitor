@@ -69,6 +69,64 @@ class extends="testbox.system.BaseSpec" {
 				expect( identity.path() ).toInclude( server.boxlang.runtimeHome )
 			} )
 
+			describe( "under CommandBox", () => {
+
+				function commandBoxHome( required string version ) {
+					var home = variables.folder & "/ABC123-site/boxlang-#arguments.version#/WEB-INF/boxlang"
+					directoryCreate( home, true )
+					return home
+				}
+
+				function inHome( required string home ) {
+					return new bxModules.bxMonitor.models.AgentIdentity( { agentIdFile: "", serverName: "web-1", environment: "production" }, javacast( "null", "" ), arguments.home )
+				}
+
+				it( "keeps the id in the server's folder, which a BoxLang upgrade does not replace", () => {
+					var identity = inHome( commandBoxHome( "1.20.0.64" ) )
+					expect( identity.path() ).toBe( variables.folder & "/ABC123-site/bx-monitor/agent-id" )
+					var id = identity.get()
+					expect( trim( fileRead( identity.path() ) ) ).toBe( id )
+				} )
+
+				it( "keeps the same id across a BoxLang upgrade", () => {
+					var before = inHome( commandBoxHome( "1.20.0.64" ) ).get()
+					expect( inHome( commandBoxHome( "1.21.0.5" ) ).get() ).toBe( before )
+				} )
+
+				it( "carries over an id an earlier version kept in a BoxLang version's folder", () => {
+					var old = commandBoxHome( "1.19.0.12" )
+					directoryCreate( old & "/bx-monitor" )
+					fileWrite( old & "/bx-monitor/agent-id", "3045ad35-a98b-4020-ada5-8965dfb10781" )
+					var identity = inHome( commandBoxHome( "1.20.0.64" ) )
+					expect( identity.get() ).toBe( "3045ad35-a98b-4020-ada5-8965dfb10781" )
+					expect( trim( fileRead( identity.path() ) ) ).toBe( "3045ad35-a98b-4020-ada5-8965dfb10781" )
+				} )
+
+				it( "carries over the most recently written id when several versions' folders have one", () => {
+					var older = commandBoxHome( "1.18.0.1" )
+					directoryCreate( older & "/bx-monitor" )
+					fileWrite( older & "/bx-monitor/agent-id", "11111111-1111-4111-8111-111111111111" )
+					var newer = commandBoxHome( "1.19.0.12" )
+					directoryCreate( newer & "/bx-monitor" )
+					fileWrite( newer & "/bx-monitor/agent-id", "22222222-2222-4222-8222-222222222222" )
+					createObject( "java", "java.io.File" ).init( older & "/bx-monitor/agent-id" ).setLastModified( javacast( "long", getTickCount() - 86400000 ) )
+					expect( inHome( commandBoxHome( "1.20.0.64" ) ).get() ).toBe( "22222222-2222-4222-8222-222222222222" )
+				} )
+
+				it( "leaves a BoxLang home that is not laid out the CommandBox way alone", () => {
+					var home = variables.folder & "/serverHome/WEB-INF/boxlang"
+					directoryCreate( home, true )
+					expect( inHome( home ).path() ).toBe( home & "/bx-monitor/agent-id" )
+				} )
+
+				it( "an agentIdFile that is set still wins", () => {
+					var path = variables.folder & "/chosen/agent-id"
+					var identity = new bxModules.bxMonitor.models.AgentIdentity( { agentIdFile: path, serverName: "web-1", environment: "production" }, javacast( "null", "" ), commandBoxHome( "1.20.0.64" ) )
+					expect( identity.path() ).toBe( path )
+				} )
+
+			} )
+
 			it( "uses the hostname when serverName is empty", () => {
 				var identity = new bxModules.bxMonitor.models.AgentIdentity( { agentIdFile: variables.folder & "/agent-id", serverName: "", environment: "production" } )
 				expect( len( identity.serverName() ) ).toBeGT( 0 )

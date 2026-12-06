@@ -4,6 +4,11 @@
  * read-only filesystem) the id is derived from the server name and
  * environment instead, which is stable but not unique: two servers sharing
  * both would share an id.
+ *
+ * CommandBox keeps the BoxLang home at <server folder>/boxlang-<version>/WEB-INF/boxlang,
+ * a folder a BoxLang upgrade replaces, so there the default file goes in the
+ * server folder, and an id an earlier version kept in a version's folder is
+ * carried over.
  */
 class {
 
@@ -11,13 +16,21 @@ class {
 		UUID_PATTERN = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 	}
 
-	function init( required struct settings, any log ) {
+	/** runtimeHome: the BoxLang home; the running runtime's when not given */
+	function init( required struct settings, any log, string runtimeHome ) {
 		variables.log = arguments.log ?: javacast( "null", "" )
 		variables.environment = toString( arguments.settings.environment ?: "" )
 		variables.name = trim( toString( arguments.settings.serverName ?: "" ) )
 		variables.file = trim( toString( arguments.settings.agentIdFile ?: "" ) )
+		variables.earlier = []
 		if ( !len( variables.file ) ) {
-			variables.file = server.boxlang.runtimeHome & "/bx-monitor/agent-id"
+			var home = arguments.runtimeHome ?: server.boxlang.runtimeHome
+			variables.file = home & "/bx-monitor/agent-id"
+			var serverFolder = commandBoxServerFolder( home )
+			if ( len( serverFolder ) ) {
+				variables.file = serverFolder & "/bx-monitor/agent-id"
+				variables.earlier = earlierFiles( serverFolder )
+			}
 		}
 		variables.id = ""
 		variables.from = ""
@@ -57,19 +70,94 @@ class {
 		}
 	}
 
+	/**
+	 * "" unless home is <server folder>/boxlang-<version>/WEB-INF/boxlang.
+	 * Runs while the module loads, when under CommandBox the runtime's regex
+	 * cache doesn't exist yet: Java's own matching only, no reFind().
+	 */
+	private string function commandBoxServerFolder( required string home ) {
+		try {
+			var path = createObject( "java", "java.nio.file.Paths" ).get( arguments.home, [] ).normalize()
+			var boxlang = path.getFileName()
+			var webInf = path.getParent()
+			var versioned = isNull( webInf ) ? javacast( "null", "" ) : webInf.getParent()
+			if ( isNull( boxlang ) || isNull( versioned ) || isNull( versioned.getParent() ) ) {
+				return ""
+			}
+			if ( boxlang.toString() == "boxlang" && webInf.getFileName().toString() == "WEB-INF" && versioned.getFileName().toString().matches( "(?i)boxlang-[0-9].*" ) ) {
+				return versioned.getParent().toString()
+			}
+		} catch ( any e ) {
+		}
+		return ""
+	}
+
+	/** Where versions before 0.2.1 kept the id under CommandBox: one file per BoxLang version's folder. */
+	private array function earlierFiles( required string serverFolder ) {
+		var found = []
+		try {
+			var listing = createObject( "java", "java.nio.file.Files" ).newDirectoryStream( createObject( "java", "java.nio.file.Paths" ).get( arguments.serverFolder, [] ), "boxlang-*" )
+			try {
+				var entries = listing.iterator()
+				while ( entries.hasNext() ) {
+					found.append( entries.next().resolve( "WEB-INF/boxlang/bx-monitor/agent-id" ).toString() )
+				}
+			} finally {
+				listing.close()
+			}
+		} catch ( any e ) {
+		}
+		return found
+	}
+
+	/** The id in the most recently written of the earlier files, or "" */
+	private string function carriedOver() {
+		var Paths = createObject( "java", "java.nio.file.Paths" )
+		var Files = createObject( "java", "java.nio.file.Files" )
+		var best = ""
+		var bestTime = -1
+		for ( var candidate in variables.earlier ) {
+			try {
+				var path = Paths.get( candidate, [] )
+				var id = readId( path )
+				if ( len( id ) ) {
+					var written = Files.getLastModifiedTime( path, [] ).toMillis()
+					if ( written > bestTime ) {
+						best = id
+						bestTime = written
+					}
+				}
+			} catch ( any e ) {
+			}
+		}
+		return best
+	}
+
+	private string function readId( required any path ) {
+		var Files = createObject( "java", "java.nio.file.Files" )
+		if ( Files.isRegularFile( arguments.path, [] ) ) {
+			var stored = lCase( trim( Files.readString( arguments.path ) ) )
+			if ( reFind( static.UUID_PATTERN, stored ) ) {
+				return stored
+			}
+		}
+		return ""
+	}
+
 	private void function resolve() {
 		try {
 			var Files = createObject( "java", "java.nio.file.Files" )
 			var target = createObject( "java", "java.nio.file.Paths" ).get( variables.file, [] )
-			if ( Files.isRegularFile( target, [] ) ) {
-				var stored = lCase( trim( Files.readString( target ) ) )
-				if ( reFind( static.UUID_PATTERN, stored ) ) {
-					variables.id = stored
-					variables.from = "file"
-					return
-				}
+			var stored = readId( target )
+			if ( len( stored ) ) {
+				variables.id = stored
+				variables.from = "file"
+				return
 			}
-			var fresh = lCase( createObject( "java", "java.util.UUID" ).randomUUID().toString() )
+			var fresh = carriedOver()
+			if ( !len( fresh ) ) {
+				fresh = lCase( createObject( "java", "java.util.UUID" ).randomUUID().toString() )
+			}
 			if ( !isNull( target.getParent() ) ) {
 				Files.createDirectories( target.getParent(), [] )
 			}

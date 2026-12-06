@@ -1,5 +1,9 @@
 # Changelog
 
+**Unreleased**
+
+- CommandBox: the agent id is kept in the server's folder (`~/.CommandBox/server/<id>-<name>/bx-monitor/agent-id`) instead of the BoxLang version's folder inside it, so upgrading BoxLang no longer makes the server look new to the collector. An id kept in a version's folder is carried over.
+
 **0.2.0**
 
 - ColdBox: a request is named by the route pattern that matched (`GET /users/:id`), and an exception ColdBox's own handler caught is reported and counts the request as an error. A ColdBox request answered with `5xx` counts as an error. Verified on CommandBox 6.3.5 with BoxLang 1.20.0.

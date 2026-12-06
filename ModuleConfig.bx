@@ -38,7 +38,7 @@ class {
 			maxStackFrames        : 40,
 			maxBufferedErrors     : 500,
 			maxRoutesPerHeartbeat : 50,
-			// "": <BoxLang home>/bx-monitor/agent-id
+			// "": <BoxLang home>/bx-monitor/agent-id; under CommandBox, the server's folder
 			agentIdFile           : ""
 		};
 

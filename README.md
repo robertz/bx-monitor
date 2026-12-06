@@ -73,7 +73,7 @@ Use `${env.NAME}` or `${env.NAME:default}` with a non-empty default. BoxLang 1.1
 | `maxStackFrames` | `40` | Stack traces are cut to this many lines. |
 | `maxBufferedErrors` | `500` | Errors held between heartbeats. When full, the oldest is dropped and counted. |
 | `maxRoutesPerHeartbeat` | `50` | The busiest routes are listed; the rest are summed as `<other>`. |
-| `agentIdFile` | `""` | Where the agent id is kept. Empty means `<BoxLang home>/bx-monitor/agent-id`. |
+| `agentIdFile` | `""` | Where the agent id is kept. Empty means `<BoxLang home>/bx-monitor/agent-id`, or under CommandBox the server's folder (see [Agent id](#agent-id)). |
 
 ## See exactly what is sent
 
@@ -227,6 +227,8 @@ ColdBox sends every request through one template and answers exceptions with its
 ## Agent id
 
 The collector knows a server by an agent id, a UUID generated on first start and kept in `agentIdFile` so it survives restarts. Deleting the file makes the server look new.
+
+Under CommandBox the BoxLang home sits in a folder named after the BoxLang version (`~/.CommandBox/server/<id>-<name>/boxlang-1.20.0.64/WEB-INF/boxlang`), which a BoxLang upgrade replaces. So there the default file is one level above it, in the server's own folder: `~/.CommandBox/server/<id>-<name>/bx-monitor/agent-id`. An upgrade keeps the id; `box server forget` deletes it. An id that 0.2.0 or earlier kept in a version's folder is carried over on first start.
 
 Where the file can't be written (Lambda, a read-only filesystem), the id is derived from `serverName` and `environment` instead, and the module logs that it did so. That id is stable but not unique: **two servers with the same name and environment will share it** and appear as one. Give them different names, or point `agentIdFile` at somewhere writable.
 
