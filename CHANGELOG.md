@@ -1,6 +1,6 @@
 # Changelog
 
-**Unreleased**
+**0.2.1**
 
 - CommandBox: the agent id is kept in the server's folder (`~/.CommandBox/server/<id>-<name>/bx-monitor/agent-id`) instead of the BoxLang version's folder inside it, so upgrading BoxLang no longer makes the server look new to the collector. An id kept in a version's folder is carried over.
 
