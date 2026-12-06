@@ -1,6 +1,6 @@
 {
     "name":"BxMonitor",
-    "version":"0.2.1",
+    "version":"0.2.2",
     "author":"Robert Zehnder",
     "slug":"bx-monitor",
     "shortDescription":"Outbound-only monitoring for any BoxLang server: pushes registration, heartbeats, checks, request stats and redacted errors to a collector you host yourself.",
