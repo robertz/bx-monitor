@@ -18,6 +18,33 @@ class extends="testbox.system.BaseSpec" {
 				expect( isNull( make().take() ) ).toBeTrue()
 			} )
 
+			it( "adds up the queries its requests ran, and leaves them out when there were none", () => {
+				var buffer = make()
+				buffer.record( "GET /a", 50, false, 2, 30.4 )
+				buffer.record( "GET /a", 50, false, 1, 10.4 )
+				buffer.record( "GET /b", 5 )
+				var summary = buffer.summarize( buffer.take() )
+				expect( summary.dbCount ).toBe( 3 )
+				expect( summary.dbMs ).toBe( 41 )
+				expect( summary.byRoute[ 1 ].dbCount ).toBe( 3 )
+				expect( summary.byRoute[ 1 ].dbMs ).toBe( 41 )
+				expect( summary.byRoute[ 2 ].keyExists( "dbCount" ) ).toBeFalse()
+				buffer.record( "GET /b", 5 )
+				expect( buffer.summarize( buffer.take() ).keyExists( "dbCount" ) ).toBeFalse()
+			} )
+
+			it( "summarizes timings by name with their total", () => {
+				var buffer = make()
+				buffer.record( "main", 12 )
+				buffer.record( "main", 30 )
+				buffer.record( "reports", 4 )
+				var timings = buffer.summarizeTimings( buffer.take() )
+				expect( timings.count ).toBe( 3 )
+				expect( timings.totalMs ).toBe( 46 )
+				expect( timings.p95Ms ).toBe( 30 )
+				expect( timings.byName[ 1 ] ).toBe( { name: "main", count: 2, totalMs: 42, p95Ms: 30 } )
+			} )
+
 			it( "counts requests and errors", () => {
 				var buffer = make()
 				buffer.record( "GET /a", 5 )

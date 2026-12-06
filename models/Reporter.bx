@@ -27,7 +27,8 @@ class {
 		required any checks,
 		required any transport,
 		any log,
-		string agentVersion = "0.1.0"
+		string agentVersion = "0.1.0",
+		struct insight = {}
 	) {
 		variables.settings = arguments.settings
 		variables.identity = arguments.identity
@@ -37,6 +38,15 @@ class {
 		variables.transport = arguments.transport
 		variables.log = arguments.log ?: javacast( "null", "" )
 		variables.agentVersion = arguments.agentVersion
+		variables.insight = arguments.insight
+		variables.sendsSql = lCase( toString( arguments.settings.errorDetail ?: "redacted" ) ) != "none"
+		variables.reportsErrors = arguments.settings.captureErrors ?: true
+		var Pattern = createObject( "java", "java.util.regex.Pattern" )
+		variables.sqlStrings = Pattern.compile( "'(?:[^']|'')*'" )
+		variables.sqlNumbers = Pattern.compile( "(?<![\w:@$?.])\d+(?:\.\d+)?(?!\w)" )
+		variables.sqlSpaces = Pattern.compile( "\s+" )
+		variables.gcSent = gcTotals()
+		variables.gcSeen = variables.gcSent
 		var configured = arguments.settings.heartbeatIntervalSec ?: 30
 		variables.intervalSec = isNumeric( configured ) && configured >= static.MIN_INTERVAL_SEC && configured <= static.MAX_INTERVAL_SEC ? int( configured ) : 30
 		variables.registered = false
@@ -144,7 +154,7 @@ class {
 		for ( var name in installed ) {
 			modules.append( { "name": moduleSlug( name, installed[ name ] ), "version": toString( installed[ name ].version ?: "" ) } )
 		}
-		return {
+		var registration = {
 			"protocolVersion" : static.PROTOCOL_VERSION,
 			"agentId"         : variables.identity.get(),
 			"name"            : variables.identity.serverName(),
@@ -161,9 +171,14 @@ class {
 			"startedAt"       : instant( runtimeBean().getStartTime() ),
 			"agentVersion"    : variables.agentVersion
 		}
+		var appVersion = trim( toString( variables.settings.appVersion ?: "" ) )
+		if ( len( appVersion ) ) {
+			registration[ "appVersion" ] = left( appVersion, 100 )
+		}
+		return registration
 	}
 
-	struct function buildHeartbeat( any rawMetrics, required struct drained, required array checkResults ) {
+	struct function buildHeartbeat( any rawMetrics, required struct drained, required array checkResults, struct extras = {} ) {
 		var payload = {
 			"protocolVersion" : static.PROTOCOL_VERSION,
 			"agentId"         : variables.identity.get(),
@@ -177,8 +192,102 @@ class {
 		}
 		if ( !isNull( arguments.rawMetrics ) ) {
 			payload[ "requests" ] = variables.metrics.summarize( arguments.rawMetrics )
+			if ( ( arguments.extras.slowRequests ?: [] ).len() ) {
+				payload.requests[ "slowest" ] = arguments.extras.slowRequests
+			}
+		}
+		var flights = arguments.extras.flights ?: { seen: false }
+		if ( flights.seen ) {
+			payload[ "inFlight" ] = { "count": flights.count }
+			if ( flights.count > 0 ) {
+				payload.inFlight[ "oldestMs" ] = flights.oldestMs
+				payload.inFlight[ "oldestRoute" ] = flights.oldestRoute
+			}
+		}
+		if ( arguments.extras.keyExists( "rawQueries" ) ) {
+			payload[ "queries" ] = queriesOf( arguments.extras.rawQueries, arguments.extras.slowQueries ?: [] )
 		}
 		return payload
+	}
+
+	private struct function queriesOf( required any rawQueries, required array slowQueries ) {
+		var timings = variables.insight.queryMetrics.summarizeTimings( arguments.rawQueries )
+		var out = {
+			"count"        : timings.count,
+			"totalMs"      : timings.totalMs,
+			"p95Ms"        : timings.p95Ms,
+			"byDatasource" : timings.byName.map( ( entry ) => {
+				return { "name": entry.name, "count": entry.count, "totalMs": entry.totalMs, "p95Ms": entry.p95Ms }
+			} )
+		}
+		if ( arguments.slowQueries.len() ) {
+			out[ "slowest" ] = arguments.slowQueries.map( ( entry ) => {
+				var line = { "datasource": entry.datasource, "durationMs": entry.durationMs, "occurredAt": entry.occurredAt }
+				if ( variables.sendsSql ) {
+					line[ "sql" ] = withoutLiterals( entry.sql )
+				}
+				if ( entry.keyExists( "route" ) ) {
+					line[ "route" ] = entry.route
+				}
+				return line
+			} )
+		}
+		return out
+	}
+
+	/** Every string and number in the SQL becomes ?, so no value a developer wrote into a query is sent. */
+	private string function withoutLiterals( required string sql ) {
+		var text = variables.sqlStrings.matcher( arguments.sql ).replaceAll( "?" )
+		text = variables.sqlNumbers.matcher( text ).replaceAll( "?" )
+		return left( trim( variables.sqlSpaces.matcher( text ).replaceAll( " " ) ), 500 )
+	}
+
+	/** What the heartbeat carries besides the request metrics and errors; putBack() undoes it. */
+	private struct function takeExtras() {
+		var extras = {}
+		if ( variables.insight.isEmpty() ) {
+			return extras
+		}
+		extras.flights = variables.insight.inFlight.inspect()
+		if ( variables.reportsErrors ) {
+			for ( var stuck in extras.flights.overdue ) {
+				variables.errors.capture(
+					{ type: "bx-monitor.LongRequest", message: "#stuck.route# has been running for #int( stuck.runningMs / 1000 )# s", stackTrace: stuck.stackTrace },
+					{ route: stuck.route, method: stuck.method, runningMs: stuck.runningMs }
+				)
+			}
+		}
+		extras.slowRequests = variables.insight.slowRequests.take()
+		extras.slowQueries = variables.insight.slowQueries.take()
+		var rawQueries = variables.insight.queryMetrics.take()
+		if ( !isNull( rawQueries ) ) {
+			extras.rawQueries = rawQueries
+		}
+		return extras
+	}
+
+	private void function putBack( required struct extras ) {
+		if ( arguments.extras.keyExists( "slowRequests" ) ) {
+			variables.insight.slowRequests.restore( arguments.extras.slowRequests )
+		}
+		if ( arguments.extras.keyExists( "slowQueries" ) ) {
+			variables.insight.slowQueries.restore( arguments.extras.slowQueries )
+		}
+		if ( arguments.extras.keyExists( "rawQueries" ) ) {
+			variables.insight.queryMetrics.merge( arguments.extras.rawQueries )
+		}
+	}
+
+	private struct function gcTotals() {
+		var totals = { count: 0, timeMs: 0 }
+		try {
+			for ( var collector in createObject( "java", "java.lang.management.ManagementFactory" ).getGarbageCollectorMXBeans() ) {
+				totals.count += max( collector.getCollectionCount(), 0 )
+				totals.timeMs += max( collector.getCollectionTime(), 0 )
+			}
+		} catch ( any e ) {
+		}
+		return totals
 	}
 
 	private struct function register() {
@@ -192,9 +301,14 @@ class {
 
 	private numeric function heartbeat() {
 		var rawMetrics = variables.metrics.take()
+		var extras = {}
+		try {
+			extras = takeExtras()
+		} catch ( any e ) {
+		}
 		var drained = variables.errors.drain()
 		try {
-			var wait = deliver( rawMetrics ?: javacast( "null", "" ), drained )
+			var wait = deliver( rawMetrics ?: javacast( "null", "" ), drained, extras )
 			variables.buildFailures = 0
 			return wait
 		} catch ( any e ) {
@@ -204,6 +318,7 @@ class {
 					variables.metrics.merge( rawMetrics )
 				}
 				variables.errors.restore( drained.errors, drained.dropped )
+				putBack( extras )
 			} else {
 				// the same data has failed three times: it may be what breaks the heartbeat
 				variables.buildFailures = 0
@@ -213,11 +328,11 @@ class {
 		}
 	}
 
-	private numeric function deliver( any rawMetrics, required struct drained ) {
+	private numeric function deliver( any rawMetrics, required struct drained, struct extras = {} ) {
 		var drained = arguments.drained
 		var rawMetrics = arguments.rawMetrics ?: javacast( "null", "" )
 		var heartbeatAnswered = true
-		var payload = buildHeartbeat( rawMetrics ?: javacast( "null", "" ), drained, variables.checks.run() )
+		var payload = buildHeartbeat( rawMetrics ?: javacast( "null", "" ), drained, variables.checks.run(), arguments.extras )
 		var response = send( "/api/v1/heartbeat", payload )
 
 		if ( response.status == 409 ) {
@@ -250,11 +365,15 @@ class {
 			if ( !isNull( rawMetrics ) ) {
 				variables.metrics.merge( rawMetrics )
 			}
+			putBack( arguments.extras )
 			if ( errorsGivenUp ) {
 				variables.errors.restore( [], drained.dropped + drained.errors.len() )
 			} else {
 				variables.errors.restore( drained.errors, drained.dropped )
 			}
+		}
+		if ( isAccepted( response ) ) {
+			variables.gcSent = variables.gcSeen
 		}
 		return settle( response )
 	}
@@ -364,6 +483,25 @@ class {
 			"heapMaxBytes"     : memory.getHeapMemoryUsage().getMax(),
 			"nonHeapUsedBytes" : memory.getNonHeapMemoryUsage().getUsed(),
 			"threadCount"      : ManagementFactory.getThreadMXBean().getThreadCount()
+		}
+		variables.gcSeen = gcTotals()
+		out[ "gcCount" ] = max( variables.gcSeen.count - variables.gcSent.count, 0 )
+		out[ "gcTimeMs" ] = max( variables.gcSeen.timeMs - variables.gcSent.timeMs, 0 )
+		try {
+			var pools = []
+			for ( var pool in ManagementFactory.getMemoryPoolMXBeans() ) {
+				var usage = pool.getUsage()
+				if ( pool.getType().name() != "HEAP" || isNull( usage ) ) {
+					continue
+				}
+				var line = { "name": toString( pool.getName() ), "usedBytes": usage.getUsed() }
+				if ( usage.getMax() >= 0 ) {
+					line[ "maxBytes" ] = usage.getMax()
+				}
+				pools.append( line )
+			}
+			out[ "pools" ] = pools
+		} catch ( any e ) {
 		}
 		try {
 			var cpu = ManagementFactory.getOperatingSystemMXBean().getProcessCpuLoad()

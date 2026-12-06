@@ -21,6 +21,8 @@ class {
 			serverName            : "",
 			environment           : "production",
 			tags                  : [],
+			// the version of your app (a release name, a git sha): sent with registration
+			appVersion            : "",
 			// the collector's register response overrides this
 			heartbeatIntervalSec  : 30,
 			timeoutMs             : 5000,
@@ -40,18 +42,27 @@ class {
 			maxRoutesPerHeartbeat : 50,
 			// route names as the dashboard shows them, e.g. "GET /events": not counted, not timed
 			ignoreRoutes          : [],
+			// a request slower than this is listed by itself; 0: none are
+			slowRequestMs         : 1000,
+			// a request still running after this long is reported once, with its stack; 0: never
+			longRequestMs         : 30000,
+			// false: queries are not counted or timed
+			captureQueries        : true,
+			// a query slower than this is listed by itself, its literals removed; 0: none are
+			slowQueryMs           : 500,
 			// "": <BoxLang home>/bx-monitor/agent-id; under CommandBox, the server's folder
 			agentIdFile           : ""
 		};
 
 		// A listener is only bound to points that exist when it is registered, and
 		// BoxExpress declares its own on first use, which is after this module loads.
-		customInterceptionPoints = [ "onExpressRequestEnd", "onExpressError" ];
+		customInterceptionPoints = [ "onExpressRequestStart", "onExpressRequestEnd", "onExpressError" ];
 
 		interceptors = [
 			{ class: "interceptors.RuntimeListener", properties: {} },
 			{ class: "interceptors.RequestListener", properties: {} },
-			{ class: "interceptors.ErrorListener", properties: {} }
+			{ class: "interceptors.ErrorListener", properties: {} },
+			{ class: "interceptors.QueryListener", properties: {} }
 		];
 	}
 

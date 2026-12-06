@@ -24,7 +24,7 @@ class {
 			if ( arrayLen( thrown ) ) {
 				server.bxMonitorAgent.captureError( thrown[ 1 ], context( route ) )
 			}
-			server.bxMonitorAgent.requestEnded( route, true )
+			server.bxMonitorAgent.requestEnded( route, true, 500 )
 		} catch ( any e ) {
 		}
 	}

@@ -1,5 +1,17 @@
 # Changelog
 
+**Unreleased**
+
+- Slowest requests: a request slower than `slowRequestMs` (1000) is listed by itself, with its status and database time.
+- Requests in flight: each heartbeat says how many requests are running and the route and age of the oldest.
+- Stuck requests: a request still running after `longRequestMs` (30000) is reported once as an error of type `bx-monitor.LongRequest`, with the stack of its thread.
+- Database time: queries are counted and timed per datasource and per route (`captureQueries`), and a query slower than `slowQueryMs` (500) is listed with its SQL, literals removed.
+- Garbage collection count and time since the last heartbeat, and heap pool usage.
+- `appVersion`: sent with registration, so a collector can mark where a new version started.
+- BoxExpress: `onExpressRequestStart` is now listened to, to know which requests are running.
+- Fixed: a BoxExpress error whose request never ended was held for ever instead of being reported after ten seconds.
+- The protocol's new fields are all optional and `protocolVersion` stays 1; a collector that predates them ignores them.
+
 **0.2.2**
 
 - `ignoreRoutes`: routes whose requests are left out of the request counts and percentiles. A response that stays open (a server-sent event stream) was timed like any other request, so one open stream could set the whole server's p95 to 60 seconds.

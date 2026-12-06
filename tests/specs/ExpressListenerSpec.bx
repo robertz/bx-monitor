@@ -82,10 +82,6 @@ class extends="testbox.system.BaseSpec" {
 				expect( heartbeat().requests.count ).toBe( 3 )
 			} )
 
-			it( "does not listen for the start event, so BoxExpress never builds its payload", () => {
-				expect( structKeyExists( variables.requests, "onExpressRequestStart" ) ).toBeFalse()
-			} )
-
 			it( "counts a 5xx as an error and a 4xx as not", () => {
 				ended( { status: 500 } )
 				ended( { status: 503 } )

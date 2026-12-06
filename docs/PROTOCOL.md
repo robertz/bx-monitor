@@ -1,6 +1,6 @@
 # bx-monitor wire protocol v1
 
-The protocol is the product boundary: anyone should be able to write their own collector from this document alone. Any change bumps `protocolVersion` and is made in **both** repos.
+The protocol is the product boundary: anyone should be able to write their own collector from this document alone. A change that an existing collector or emitter could not read bumps `protocolVersion` and is made in **both** repos. A new **optional** field does not: a collector ignores fields it doesn't know, and an emitter must not rely on a collector reading them. The optional fields are listed under [Optional fields](#optional-fields).
 
 ### Transport and auth
 
@@ -28,7 +28,7 @@ Sent on runtime start, and again whenever the collector answers a heartbeat with
 }
 ```
 
-`agentId` is a UUID that stays the same across restarts (see the emitter handoff for where it is stored). Response `200`:
+`startedAt` is when the runtime started, and is the same on every registration of that run, including one sent after a `409`. `agentId` is a UUID that stays the same across restarts (see the emitter handoff for where it is stored). Response `200`:
 
 ```json
 { "serverId": "…", "heartbeatIntervalSec": 30 }
@@ -76,6 +76,47 @@ Sent from the module's `onUnload` on a graceful shutdown. Best effort, with a 2 
 ```
 
 This lets the dashboard show the difference between "stopped" (deregistered) and "lost" (heartbeats stopped arriving).
+
+### Optional fields
+
+Added since the first release of v1. An emitter sends each only when it has something to say; a collector that predates them ignores them.
+
+**Register**
+
+- `appVersion` (string, up to 100 characters): the version of the application the server runs, as its operator names it (`2026.12.1`, a git sha). With `startedAt` it lets a collector mark on its charts where a new version started.
+
+**Heartbeat**
+
+```json
+{
+  "jvm": {
+    "gcCount": 3,
+    "gcTimeMs": 41,
+    "pools": [ { "name": "G1 Old Gen", "usedBytes": 0, "maxBytes": 0 } ]
+  },
+  "inFlight": { "count": 2, "oldestMs": 41250, "oldestRoute": "GET /reports/:id" },
+  "requests": {
+    "dbCount": 0,
+    "dbMs": 0,
+    "byRoute": [ { "route": "GET /api/feeds/:id", "count": 0, "errorCount": 0, "p95Ms": 0, "dbCount": 0, "dbMs": 0 } ],
+    "slowest": [ { "route": "GET /reports/:id", "durationMs": 4210, "status": 200, "dbMs": 3900, "dbCount": 12, "occurredAt": "…" } ]
+  },
+  "queries": {
+    "count": 0,
+    "totalMs": 0,
+    "p95Ms": 0,
+    "byDatasource": [ { "name": "main", "count": 0, "totalMs": 0, "p95Ms": 0 } ],
+    "slowest": [ { "sql": "SELECT * FROM feeds WHERE id = ?", "datasource": "main", "durationMs": 1830, "route": "GET /reports/:id", "occurredAt": "…" } ]
+  }
+}
+```
+
+- `jvm.gcCount`, `jvm.gcTimeMs`: garbage collections, and the time they took, since the previous heartbeat that was accepted; the first heartbeat of a run counts from when the emitter started. `jvm.pools`: each heap memory pool as it is now (non-heap pools are not listed); `maxBytes` is left out when the pool has no limit.
+- `inFlight`: requests that have started and not ended, at the moment the heartbeat was built. `oldestMs` is how long the oldest has been running and `oldestRoute` its route as far as it is known. `oldestMs` and `oldestRoute` are left out when `count` is 0. Present whenever the emitter sees requests start, including with `count: 0`; it does not depend on `requests`.
+- `requests.dbCount`, `requests.dbMs`, and the same two on a `byRoute` entry: queries run by those requests, and the total time they took, in milliseconds. Left out when the emitter saw no queries. They count only queries run inside a request, so they are never more than `queries.count` and `queries.totalMs`.
+- `requests.slowest`: up to five requests of the interval that took longer than the emitter's threshold, slowest first. `occurredAt` is when the request finished. `status` is left out when the emitter doesn't know it; `dbMs` and `dbCount` when it saw no queries for that request.
+- `queries`: every query the emitter saw in the interval, whether or not a request ran it. Present only when there was at least one. `p95Ms` is a histogram bucket's upper bound, like the request percentiles. `slowest` is up to five queries over the emitter's threshold, slowest first; `occurredAt` is when the query finished. `sql` has every literal replaced with `?` and is at most 500 characters; it is left out when the emitter is set to send no error detail. `datasource` is `<inline>` when the query defined its own datasource instead of naming one. `route` is left out when no request ran the query.
+- **A long-running request** is reported once per request, as an entry in `errors` with `type` `bx-monitor.LongRequest`: its `stackTrace` is where the request's thread was when the heartbeat was built, and its `context` is `{ "route", "method", "runningMs" }`, where `runningMs` is how long it had been running when it was reported. Its fingerprint groups requests stuck in the same place. A collector that treats it as any other error will count it among errors and announce it as a new one; that is intended, but a collector may label it differently.
 
 ### Status semantics (computed by the collector)
 

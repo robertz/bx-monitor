@@ -58,6 +58,7 @@ Use `${env.NAME}` or `${env.NAME:default}` with a non-empty default. BoxLang 1.1
 | `serverName` | `""` | Name shown by the collector. Empty means the host name. |
 | `environment` | `"production"` | Free text. |
 | `tags` | `[]` | Free text labels. |
+| `appVersion` | `""` | The version of your app, however you name it (a release, a git sha; `${env.GIT_SHA}` works). Sent with registration so the collector can mark where a new version started. |
 | `heartbeatIntervalSec` | `30` | Used until the collector's register response sets its own. 5 to 3600 seconds from either; anything else means 30. |
 | `timeoutMs` | `5000` | Connect and read timeout for a call to the collector; a call is abandoned outright after twice this. 250 to 120000; anything unusable means 5000. |
 | `datasources` | `[]` | Names of datasources defined in `boxlang.json` to ping before each heartbeat. |
@@ -74,6 +75,10 @@ Use `${env.NAME}` or `${env.NAME:default}` with a non-empty default. BoxLang 1.1
 | `maxBufferedErrors` | `500` | Errors held between heartbeats. When full, the oldest is dropped and counted. |
 | `maxRoutesPerHeartbeat` | `50` | The busiest routes are listed; the rest are summed as `<other>`. |
 | `ignoreRoutes` | `[]` | Routes whose requests are not counted or timed, by the name the dashboard shows (`"GET /events"`; letter case is ignored). For a response that stays open, such as a server-sent event stream: its minutes-long duration would otherwise become the server's p95. Errors on these routes are still reported. |
+| `slowRequestMs` | `1000` | A request slower than this is listed by itself (route, duration, status, database time), up to five per heartbeat. `0` lists none. |
+| `longRequestMs` | `30000` | A request still running after this long is reported once, as an error of type `bx-monitor.LongRequest` whose stack trace is where the request is. `0` never reports one. |
+| `captureQueries` | `true` | `false`: queries are not counted or timed. |
+| `slowQueryMs` | `500` | A query slower than this is listed by itself with its SQL, literals removed, up to five per heartbeat. `0` lists none. |
 | `agentIdFile` | `""` | Where the agent id is kept. Empty means `<BoxLang home>/bx-monitor/agent-id`, or under CommandBox the server's folder (see [Agent id](#agent-id)). |
 
 ## See exactly what is sent
@@ -90,11 +95,11 @@ The three payloads, in full, are in [docs/PROTOCOL.md](docs/PROTOCOL.md). In sho
 
 | Call | When | Contains |
 |---|---|---|
-| `POST /api/v1/register` | Startup, and when the collector no longer knows this server | agent id, name, environment, tags, host name, BoxLang / Java / OS versions, runtime type, module names and versions, start time |
-| `POST /api/v1/heartbeat` | Every interval | uptime, JVM heap / non-heap / threads / CPU, check results, request counts and percentiles per route (only when requests were seen), errors, count of dropped errors |
+| `POST /api/v1/register` | Startup, and when the collector no longer knows this server | agent id, name, environment, tags, host name, BoxLang / Java / OS versions, runtime type, module names and versions, start time, and `appVersion` when set |
+| `POST /api/v1/heartbeat` | Every interval | uptime, JVM heap / non-heap / threads / CPU, check results, request counts and percentiles per route (only when requests were seen), errors, count of dropped errors; garbage collections and heap pools; requests in flight; the slowest requests; query counts and time per datasource and per route, and the slowest queries |
 | `POST /api/v1/deregister` | Graceful shutdown | agent id and `"reason": "shutdown"` |
 
-What is never sent: request or response bodies, headers, cookies, form fields, query strings, session or application data, environment variables, source code. An error's context holds the route and HTTP method and nothing else, unless you add to it yourself with `monitorCaptureException()`.
+What is never sent: request or response bodies, headers, cookies, form fields, query strings, session or application data, environment variables, source code. A query's parameter values are never read. The SQL of a slow query is sent as it was written, with every single-quoted string and number replaced by `?` (see [Slow requests, stuck requests and database time](#slow-requests-stuck-requests-and-database-time)). An error's context holds the route and HTTP method and nothing else, unless you add to it yourself with `monitorCaptureException()`.
 
 Two things are sent as they are, in every mode: **route names** (the HTTP method and script path, or BoxExpress's route pattern) and an error's **type**. If your URLs carry a secret in the path itself, it will appear in the route.
 
@@ -176,6 +181,20 @@ try {
 
 Both functions do nothing when the module is disabled and never throw, whatever they are given (a context that isn't a struct is sent as `{ value: ... }`), so you can leave the calls in place everywhere, including inside `catch` blocks.
 
+## Slow requests, stuck requests and database time
+
+Percentiles say that something was slow. These say what.
+
+- **Slowest requests.** A request slower than `slowRequestMs` is listed in the next heartbeat with its route, duration, status and the time it spent in queries. At most five per heartbeat, the slowest ones.
+- **Requests in flight.** Each heartbeat says how many requests have started and not ended, and the route and age of the oldest. A server that has hung shows it here, before any request ends.
+- **A stuck request.** A request still running after `longRequestMs` is reported once, as an error of type `bx-monitor.LongRequest`. Its stack trace is where the request's thread was when the heartbeat was built, so the collector groups requests stuck in the same place. The stack is read from the reporting thread; the request is not interrupted or slowed. Put a route that is meant to stay open (a server-sent event stream) in `ignoreRoutes`.
+- **Database time.** Every query the runtime runs is counted and timed, by datasource. A query run during a request adds to that request's route, so the dashboard can say how much of a route's time is the database. A datasource defined in the call rather than by name is `<inline>`. A query of queries is not counted.
+- **Slowest queries.** A query slower than `slowQueryMs` is listed with its datasource, duration, the route that ran it, and its SQL.
+- **Garbage collection.** Each heartbeat carries the number of collections and the time they took since the last one, and how full each heap pool is.
+- **App version.** Set `appVersion` and the collector can show where on a chart a new version started.
+
+What is sent of a query: the SQL **as your code wrote it**, never with parameter values (`:id` and `?` stay as they are), and with every single-quoted string and every number replaced by `?`, cut to 500 characters. `WHERE email = 'bob@example.com' AND id = 42` leaves as `WHERE email = ? AND id = ?`. Table and column names are sent. With `errorDetail: "none"` no SQL is sent at all, only the datasource and the time. One thing is not caught: MySQL accepts a string in double quotes (`WHERE email = "bob@example.com"`), and a double-quoted value is left alone because everywhere else it is a column name. If your SQL has those, use `slowQueryMs: 0` or `errorDetail: "none"`.
+
 ## How it works
 
 - **One background thread** runs the reporting loop, and no request thread ever touches the network. `onRuntimeStart` starts the loop. The module's `onUnload`, or a JVM shutdown hook when the process is stopped by a signal without unloading its modules (a BoxExpress app), stops it, waits up to a second for a cycle that is under way, and sends the goodbye with a 2 second limit; nothing is sent after the goodbye.
@@ -190,10 +209,10 @@ Measured on BoxLang 1.19.0 MiniServer on an Apple-silicon Mac with `scripts/meas
 
 | | Not installed | Installed, disabled | Reporting to a black hole |
 |---|---|---|---|
-| Launch to first answered request | 697–728 ms | 742–789 ms | 778–801 ms |
-| Mean request time (trivial page, over loopback) | 1.09–1.17 ms | 1.18–1.28 ms | 1.34–1.88 ms |
+| Launch to first answered request | 682–742 ms | 744–772 ms | 812–843 ms |
+| Mean request time (trivial page, over loopback) | 1.03–1.17 ms | 1.08–1.14 ms | 1.40–1.52 ms |
 
-So installing the module adds roughly 50 to 80 ms to startup (BoxLang loading the module), and a dead collector adds nothing a request waits on. In-process, timing a request takes about 45 microseconds and capturing an error about 0.4 ms (the redaction itself happens later, on the background thread). The request means above differ by less than the run-to-run noise of the measurement, so read them as "a fraction of a millisecond at most", not as exact figures. The first start after installing or upgrading is slower by a few hundred milliseconds while BoxLang compiles the module.
+So installing the module adds roughly 50 ms to startup when it is disabled and 100 to 130 ms when it reports (BoxLang loading the module and its classes), and a dead collector adds nothing a request waits on. In-process, timing a request takes about 45 microseconds and capturing an error about 0.4 ms (the redaction itself happens later, on the background thread). The request means above differ by less than the run-to-run noise of the measurement, so read them as "a fraction of a millisecond at most", not as exact figures. The first start after installing or upgrading is slower by a few hundred milliseconds while BoxLang compiles the module.
 
 ### Verified on a real runtime
 
@@ -238,6 +257,9 @@ On an ephemeral filesystem that is writable (most containers), the file is writt
 ## Limitations
 
 - p50 and p95 are the upper bound of a histogram bucket (a 12 ms request reports as 15 ms), not exact values.
+- A stuck request is noticed when a heartbeat is built, so one that passes `longRequestMs` is reported up to one interval later. Outside BoxExpress, a request in flight is named by its method and script (`GET /index.bxm`), since its route is only known when it ends.
+- A query is added to a request only when it runs on the request's own thread; one run in a `thread` block or with `runAsync` is counted for the server and not for the route. A query that throws is not counted.
+- Requests in flight and stuck requests need the request's start to be announced: the runtime's `onRequestStart`, or BoxExpress 0.2.31+.
 - Outside BoxExpress and ColdBox, a route is the HTTP method and script path (`GET /index.bxm`), so an app that puts ids in the path produces many routes; the route cap keeps that bounded.
 - A request for a missing template raises `onError` in BoxLang, so it is counted and reported as an error.
 - Datasource checks run on a background thread, outside any application, so only datasources defined in `boxlang.json` can be checked. One defined only in an `Application.bx` reports `down` with a detail saying so (checked on MiniServer). See [Checks](#checks) for how to check one of those.

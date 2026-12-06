@@ -1,0 +1,27 @@
+/** Stands in for BoxLang's PendingQuery and its DataSource in a postQueryExecute event. */
+class {
+
+	function init( string sql = "", string name = "main", boolean inline = false ) {
+		variables.sql = arguments.sql
+		variables.dsName = arguments.name
+		variables.inline = arguments.inline
+		return this
+	}
+
+	function getOriginalSql() {
+		return variables.sql
+	}
+
+	function getDataSource() {
+		return this
+	}
+
+	function getConfiguration() {
+		return { onTheFly: variables.inline }
+	}
+
+	function getOriginalName() {
+		return variables.dsName
+	}
+
+}

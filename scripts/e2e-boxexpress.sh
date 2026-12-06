@@ -22,6 +22,13 @@ rm -rf "$WORK"
 mkdir -p "$WORK/home/modules" "$WORK/home/config" "$WORK/app"
 ln -s "$ROOT" "$WORK/home/modules/bx-monitor"
 ln -s "$(cd "$BOXEXPRESS_DIR" && pwd)" "$WORK/home/modules/boxexpress"
+# a JDBC driver, when one is installed, so real queries are timed too
+DERBY_DIR="${DERBY_DIR:-$HOME/.boxlang/modules/bx-derby}"
+HAS_DB=0
+if [[ -d "$DERBY_DIR" ]]; then
+	ln -s "$DERBY_DIR" "$WORK/home/modules/bx-derby"
+	HAS_DB=1
+fi
 cat > "$WORK/home/config/boxlang.json" <<JSON
 {
     "modules": {
@@ -32,6 +39,10 @@ cat > "$WORK/home/config/boxlang.json" <<JSON
                 "serverName": "e2e-boxexpress",
                 "environment": "e2e",
                 "tags": [ "boxexpress" ],
+                "appVersion": "e2e-build-7",
+                "slowRequestMs": 300,
+                "longRequestMs": 2000,
+                "slowQueryMs": 1,
                 "diskPaths": [ "/" ]
             }
         }
@@ -44,6 +55,26 @@ app.set( "log", false )
 app.get( "/feeds/:id", ( req, res ) => {
 	sleep( 50 )
 	res.json( { id: req.params.id } )
+} )
+app.get( "/slow", ( req, res ) => {
+	sleep( 600 )
+	res.json( { slow: true } )
+} )
+app.get( "/stuck", ( req, res ) => {
+	sleep( 9000 )
+	res.json( { stuck: true } )
+} )
+things = { driver: "derby", connectionString: "jdbc:derby:memory:e2e;create=true" }
+app.get( "/db/:id", ( req, res ) => {
+	lock name="e2e-things" type="exclusive" timeout="10" {
+		if ( !server.keyExists( "e2eThings" ) ) {
+			queryExecute( "CREATE TABLE things ( id INT, name VARCHAR(40) )", [], { datasource: things } )
+			server.e2eThings = true
+		}
+	}
+	queryExecute( "INSERT INTO things VALUES ( :id, 'secret-literal' )", { id: req.params.id }, { datasource: things } )
+	var found = queryExecute( "SELECT * FROM things WHERE name = 'secret-literal' AND id > 0", [], { datasource: things } )
+	res.json( { rows: found.recordCount } )
 } )
 app.get( "/boom", ( req, res ) => {
 	throw( type = "Demo.Failure", message = "boom password=hunter2", detail = "GET /x?token=abc123" )
@@ -79,6 +110,13 @@ done
 curl -s -o /dev/null -m 3 "http://127.0.0.1:$WEB_PORT/boom"
 curl -s -o /dev/null -m 3 "http://127.0.0.1:$WEB_PORT/handled"
 curl -s -o /dev/null -m 3 "http://127.0.0.1:$WEB_PORT/nowhere"
+curl -s -o /dev/null -m 3 "http://127.0.0.1:$WEB_PORT/slow"
+curl -s -o /dev/null -m 12 "http://127.0.0.1:$WEB_PORT/stuck" &
+if [[ "$HAS_DB" == 1 ]]; then
+	for i in 1 2 3; do
+		curl -s -m 5 "http://127.0.0.1:$WEB_PORT/db/$i"; echo
+	done
+fi
 sleep 8
 kill "$SERVER_PID"
 for _ in $(seq 1 80); do
@@ -94,7 +132,8 @@ echo "--- server log"
 cat "$WORK/server.log"
 status=0
 for wanted in "POST /api/v1/register" "POST /api/v1/heartbeat" "POST /api/v1/deregister" \
-	"GET /feeds/:id" "GET /boom" "GET /handled" "GET <unmatched>" "Demo.Failure"; do
+	"GET /feeds/:id" "GET /boom" "GET /handled" "GET <unmatched>" "Demo.Failure" \
+	"e2e-build-7" "gcCount" "inFlight" "slowest" "GET /slow" "bx-monitor.LongRequest" "GET /stuck"; do
 	if grep -qF "$wanted" "$WORK/collector.log"; then
 		echo "ok: $wanted"
 	else
@@ -102,6 +141,24 @@ for wanted in "POST /api/v1/register" "POST /api/v1/heartbeat" "POST /api/v1/der
 		status=1
 	fi
 done
+if [[ "$HAS_DB" == 1 ]]; then
+	for wanted in '"queries"' '"dbCount"' "<inline>" "GET /db/:id" "FROM things WHERE name = ?"; do
+		if grep -qF "$wanted" "$WORK/collector.log"; then
+			echo "ok: $wanted"
+		else
+			echo "MISSING: $wanted"
+			status=1
+		fi
+	done
+	if grep -qF "secret-literal" "$WORK/collector.log"; then
+		echo "LEAK: a literal from a query reached the collector"
+		status=1
+	else
+		echo "ok: no literal from a query reached the collector"
+	fi
+else
+	echo "skipped: no bx-derby at $DERBY_DIR, so no real query was run"
+fi
 if grep -qF "Demo.Missing" "$WORK/collector.log"; then
 	echo "UNWANTED: the error answered with a 404 was reported"
 	status=1

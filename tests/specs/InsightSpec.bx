@@ -1,0 +1,354 @@
+/**
+ * What a heartbeat says beyond counts and percentiles: requests in flight,
+ * the slowest requests, a request that has run too long, garbage collection,
+ * the app's version, and database time. Driven through the agent and the
+ * listeners, against a stub collector.
+ */
+class extends="testbox.system.BaseSpec" {
+
+	function boot( struct overrides = {} ) {
+		var settings = duplicate( getModuleInfo( "bxMonitor" ).settings )
+		settings.collectorUrl = variables.stub.baseUrl()
+		settings.apiKey = "k"
+		settings.serverName = "spec-server"
+		settings.timeoutMs = 1000
+		settings.agentIdFile = variables.folder & "/agent-id"
+		settings.append( arguments.overrides, true )
+		variables.agent = new bxModules.bxMonitor.models.Agent( settings, new tests.helpers.FakeLog() )
+		server.bxMonitorAgent = variables.agent
+		variables.requests = new bxModules.bxMonitor.interceptors.RequestListener()
+		variables.queries = new bxModules.bxMonitor.interceptors.QueryListener()
+	}
+
+	function started( string pattern = "/feeds/:id" ) {
+		variables.requests.onExpressRequestStart( { req: { method: "GET", routePattern: arguments.pattern }, method: "GET", path: "/feeds/42" } )
+	}
+
+	function ended( struct overrides = {} ) {
+		var data = { method: "GET", path: "/feeds/42", route: "GET /feeds/:id", status: 200, durationMs: 40 }
+		data.append( arguments.overrides, true )
+		variables.requests.onExpressRequestEnd( data )
+	}
+
+	function ran( required string sql, required numeric ms, string datasource = "main" ) {
+		variables.queries.postQueryExecute( {
+			executionTime: arguments.ms,
+			sql: "the runtime's copy, with values: 'bob@example.com'",
+			pendingQuery: new tests.helpers.FakePendingQuery( arguments.sql, arguments.datasource )
+		} )
+	}
+
+	function heartbeat() {
+		variables.agent.reporter().cycle()
+		variables.agent.reporter().cycle()
+		return variables.stub.received( "/api/v1/heartbeat" ).last().body
+	}
+
+	function next() {
+		variables.agent.reporter().cycle()
+		return variables.stub.received( "/api/v1/heartbeat" ).last().body
+	}
+
+	function run() {
+
+		describe( "What a heartbeat says beyond the counts", () => {
+
+			beforeEach( () => {
+				variables.stub = new tests.helpers.StubCollector()
+				variables.folder = getTempDirectory() & "bx-monitor-spec-" & createUUID()
+				directoryCreate( variables.folder )
+				variables.hadAgent = server.keyExists( "bxMonitorAgent" )
+				if ( variables.hadAgent ) {
+					variables.previousAgent = server.bxMonitorAgent
+				}
+			} )
+
+			afterEach( () => {
+				if ( variables.hadAgent ) {
+					server.bxMonitorAgent = variables.previousAgent
+				} else {
+					server.delete( "bxMonitorAgent" )
+				}
+				variables.agent.shutdown()
+				variables.stub.stop()
+				directoryDelete( variables.folder, true )
+			} )
+
+			describe( "requests in flight", () => {
+
+				it( "are left out until a request has been seen starting", () => {
+					boot()
+					expect( heartbeat().keyExists( "inFlight" ) ).toBeFalse()
+				} )
+
+				it( "counts a request that has started and not ended, with its route and age", () => {
+					boot()
+					started()
+					var flying = heartbeat().inFlight
+					expect( flying.count ).toBe( 1 )
+					expect( flying.oldestRoute ).toBe( "GET /feeds/:id" )
+					expect( flying.oldestMs ).toBeGTE( 0 )
+					ended()
+					var landed = next().inFlight
+					expect( landed.count ).toBe( 0 )
+					expect( landed.keyExists( "oldestRoute" ) ).toBeFalse()
+				} )
+
+				it( "ends a request whose end event has no usable duration", () => {
+					boot()
+					started()
+					variables.requests.onExpressRequestEnd( { method: "GET", route: "GET /a", status: 200 } )
+					expect( heartbeat().inFlight.count ).toBe( 0 )
+				} )
+
+			} )
+
+			describe( "the slowest requests", () => {
+
+				it( "lists a request over slowRequestMs with its status and time", () => {
+					boot( { slowRequestMs: 100 } )
+					started()
+					ended( { durationMs: 250, status: 201 } )
+					started()
+					ended( { durationMs: 20 } )
+					var slowest = heartbeat().requests.slowest
+					expect( slowest.len() ).toBe( 1 )
+					expect( slowest[ 1 ].route ).toBe( "GET /feeds/:id" )
+					expect( slowest[ 1 ].durationMs ).toBe( 250 )
+					expect( slowest[ 1 ].status ).toBe( 201 )
+					expect( slowest[ 1 ].occurredAt ).toMatch( "^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$" )
+				} )
+
+				it( "lists at most five, slowest first", () => {
+					boot( { slowRequestMs: 100 } )
+					for ( var ms in [ 200, 900, 300, 800, 400, 700, 500 ] ) {
+						ended( { durationMs: ms } )
+					}
+					var slowest = heartbeat().requests.slowest
+					expect( slowest.map( ( entry ) => entry.durationMs ) ).toBe( [ 900, 800, 700, 500, 400 ] )
+				} )
+
+				it( "lists none when slowRequestMs is 0", () => {
+					boot( { slowRequestMs: 0 } )
+					ended( { durationMs: 9000 } )
+					expect( heartbeat().requests.keyExists( "slowest" ) ).toBeFalse()
+				} )
+
+				it( "leaves an ignored route out", () => {
+					boot( { slowRequestMs: 100, ignoreRoutes: [ "GET /events" ] } )
+					ended( { route: "GET /events", durationMs: 60000 } )
+					ended( { durationMs: 5 } )
+					expect( heartbeat().requests.keyExists( "slowest" ) ).toBeFalse()
+				} )
+
+				it( "sends them with the next heartbeat when one could not be delivered", () => {
+					boot( { slowRequestMs: 100 } )
+					variables.agent.reporter().cycle()
+					variables.stub.respond( "/api/v1/heartbeat", [ { status: 500 }, { status: 204 } ] )
+					ended( { durationMs: 250 } )
+					variables.agent.reporter().cycle()
+					expect( next().requests.slowest.len() ).toBe( 1 )
+				} )
+
+			} )
+
+			describe( "a request that has run too long", () => {
+
+				it( "is reported once as an error, with where its thread is", () => {
+					boot( { longRequestMs: 1 } )
+					started()
+					sleep( 15 )
+					var sent = heartbeat().errors
+					expect( sent.len() ).toBe( 1 )
+					expect( sent[ 1 ].type ).toBe( "bx-monitor.LongRequest" )
+					expect( sent[ 1 ].message ).toInclude( "GET /feeds/:id" )
+					expect( sent[ 1 ].stackTrace ).toInclude( "at boxgenerated." )
+					expect( sent[ 1 ].context.route ).toBe( "GET /feeds/:id" )
+					expect( sent[ 1 ].context.method ).toBe( "GET" )
+					expect( sent[ 1 ].context.runningMs ).toBeGTE( 1 )
+					expect( len( sent[ 1 ].fingerprint ) ).toBe( 40 )
+					expect( next().errors.len() ).toBe( 0 )
+				} )
+
+				it( "is not reported when captureErrors is false", () => {
+					boot( { longRequestMs: 1, captureErrors: false } )
+					started()
+					sleep( 15 )
+					expect( heartbeat().errors.len() ).toBe( 0 )
+				} )
+
+			} )
+
+			describe( "garbage collection", () => {
+
+				it( "sends the collections since the last heartbeat, and the heap's pools", () => {
+					boot()
+					var first = heartbeat().jvm
+					expect( first.gcCount ).toBeGTE( 0 )
+					expect( first.gcTimeMs ).toBeGTE( 0 )
+					expect( first.pools.len() ).toBeGT( 0 )
+					expect( len( first.pools[ 1 ].name ) ).toBeGT( 0 )
+					expect( first.pools[ 1 ].usedBytes ).toBeGTE( 0 )
+					createObject( "java", "java.lang.System" ).gc()
+					var second = next().jvm
+					expect( second.gcCount ).toBeGTE( 1 )
+					expect( second.gcTimeMs ).toBeGTE( 0 )
+				} )
+
+				it( "counts a collection again when its heartbeat was not accepted", () => {
+					boot()
+					heartbeat()
+					variables.stub.respond( "/api/v1/heartbeat", [ { status: 500 }, { status: 204 } ] )
+					createObject( "java", "java.lang.System" ).gc()
+					var refused = next().jvm.gcCount
+					expect( refused ).toBeGTE( 1 )
+					expect( next().jvm.gcCount ).toBeGTE( refused )
+				} )
+
+			} )
+
+			describe( "the app's version", () => {
+
+				it( "is sent with registration when appVersion is set", () => {
+					boot( { appVersion: "2026.12.1" } )
+					variables.agent.reporter().cycle()
+					expect( variables.stub.received( "/api/v1/register" ).last().body.appVersion ).toBe( "2026.12.1" )
+				} )
+
+				it( "is left out otherwise", () => {
+					boot()
+					variables.agent.reporter().cycle()
+					expect( variables.stub.received( "/api/v1/register" ).last().body.keyExists( "appVersion" ) ).toBeFalse()
+				} )
+
+			} )
+
+			describe( "database time", () => {
+
+				it( "is left out when no query ran", () => {
+					boot()
+					ended()
+					var beat = heartbeat()
+					expect( beat.keyExists( "queries" ) ).toBeFalse()
+					expect( beat.requests.keyExists( "dbCount" ) ).toBeFalse()
+					expect( beat.requests.byRoute[ 1 ].keyExists( "dbMs" ) ).toBeFalse()
+				} )
+
+				it( "counts queries and their time by datasource", () => {
+					boot()
+					ran( "SELECT 1", 12 )
+					ran( "SELECT 2", 30 )
+					ran( "SELECT 3", 4, "reports" )
+					var queries = heartbeat().queries
+					expect( queries.count ).toBe( 3 )
+					expect( queries.totalMs ).toBe( 46 )
+					expect( queries.p95Ms ).toBeGTE( 30 )
+					expect( queries.byDatasource.len() ).toBe( 2 )
+					expect( queries.byDatasource[ 1 ].name ).toBe( "main" )
+					expect( queries.byDatasource[ 1 ].count ).toBe( 2 )
+					expect( queries.byDatasource[ 1 ].totalMs ).toBe( 42 )
+					expect( queries.keyExists( "slowest" ) ).toBeFalse()
+				} )
+
+				it( "adds a request's queries to its route", () => {
+					boot()
+					started()
+					ran( "SELECT 1", 12 )
+					ran( "SELECT 2", 30 )
+					ended()
+					ended( { route: "GET /other" } )
+					var requests = heartbeat().requests
+					expect( requests.dbCount ).toBe( 2 )
+					expect( requests.dbMs ).toBe( 42 )
+					var feeds = requests.byRoute.filter( ( entry ) => entry.route == "GET /feeds/:id" )[ 1 ]
+					expect( feeds.dbCount ).toBe( 2 )
+					expect( feeds.dbMs ).toBe( 42 )
+					expect( requests.byRoute.filter( ( entry ) => entry.route == "GET /other" )[ 1 ].keyExists( "dbMs" ) ).toBeFalse()
+				} )
+
+				it( "says how much of a slow request was database time", () => {
+					boot( { slowRequestMs: 100 } )
+					started()
+					ran( "SELECT 1", 180 )
+					ended( { durationMs: 250 } )
+					var slow = heartbeat().requests.slowest[ 1 ]
+					expect( slow.dbCount ).toBe( 1 )
+					expect( slow.dbMs ).toBe( 180 )
+				} )
+
+				it( "lists a query over slowQueryMs with its literals removed and the request that ran it", () => {
+					boot( { slowQueryMs: 100 } )
+					started()
+					ran( "SELECT *   FROM users#char( 10 )#WHERE email = 'bob@example.com' AND id = 42 AND note = 'it''s' AND ref = :ref", 300 )
+					ended()
+					ran( "SELECT 1", 5 )
+					var slowest = heartbeat().queries.slowest
+					expect( slowest.len() ).toBe( 1 )
+					expect( slowest[ 1 ].sql ).toBe( "SELECT * FROM users WHERE email = ? AND id = ? AND note = ? AND ref = :ref" )
+					expect( slowest[ 1 ].datasource ).toBe( "main" )
+					expect( slowest[ 1 ].durationMs ).toBe( 300 )
+					expect( slowest[ 1 ].route ).toBe( "GET /feeds/:id" )
+					expect( variables.stub.received( "/api/v1/heartbeat" ).last().raw ).notToInclude( "bob@example.com" )
+				} )
+
+				it( "leaves the route out of a slow query no request ran, and cuts long SQL", () => {
+					boot( { slowQueryMs: 100 } )
+					ran( "SELECT " & repeatString( "a_column, ", 200 ) & "1", 300 )
+					var slow = heartbeat().queries.slowest[ 1 ]
+					expect( slow.keyExists( "route" ) ).toBeFalse()
+					expect( len( slow.sql ) ).toBe( 500 )
+				} )
+
+				it( "sends no SQL when errorDetail is none", () => {
+					boot( { slowQueryMs: 100, errorDetail: "none" } )
+					ran( "SELECT 1", 300 )
+					var slow = heartbeat().queries.slowest[ 1 ]
+					expect( slow.keyExists( "sql" ) ).toBeFalse()
+					expect( slow.durationMs ).toBe( 300 )
+				} )
+
+				it( "names a datasource defined inline, and does not count a query of queries", () => {
+					boot()
+					variables.queries.postQueryExecute( { executionTime: 5, sql: "x", pendingQuery: new tests.helpers.FakePendingQuery( "SELECT 1", "onthefly_123", true ) } )
+					variables.queries.postQueryExecute( { executionTime: 5, sql: "x", pendingQuery: { getDataSource: () => { return {} } } } )
+					var queries = heartbeat().queries
+					expect( queries.count ).toBe( 1 )
+					expect( queries.byDatasource[ 1 ].name ).toBe( "<inline>" )
+				} )
+
+				it( "sees nothing when captureQueries is false", () => {
+					boot( { captureQueries: false } )
+					started()
+					ran( "SELECT 1", 300 )
+					ended()
+					var beat = heartbeat()
+					expect( beat.keyExists( "queries" ) ).toBeFalse()
+					expect( beat.requests.keyExists( "dbCount" ) ).toBeFalse()
+				} )
+
+				it( "never throws on an event it cannot read", () => {
+					boot()
+					variables.queries.postQueryExecute( javacast( "null", "" ) )
+					variables.queries.postQueryExecute( {} )
+					variables.queries.postQueryExecute( { executionTime: "soon" } )
+					expect( heartbeat().keyExists( "queries" ) ).toBeFalse()
+				} )
+
+				it( "sends the interval's queries with the next heartbeat when one could not be delivered", () => {
+					boot( { slowQueryMs: 100 } )
+					variables.agent.reporter().cycle()
+					variables.stub.respond( "/api/v1/heartbeat", [ { status: 500 }, { status: 204 } ] )
+					ran( "SELECT 1", 300 )
+					variables.agent.reporter().cycle()
+					var queries = next().queries
+					expect( queries.count ).toBe( 1 )
+					expect( queries.slowest.len() ).toBe( 1 )
+				} )
+
+			} )
+
+		} )
+
+	}
+
+}

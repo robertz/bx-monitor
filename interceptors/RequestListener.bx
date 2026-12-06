@@ -3,8 +3,8 @@
  * request never fires those; it announces onExpressRequestEnd instead
  * (boxlang-express 0.2.31+), which already carries the route pattern
  * (GET /users/:id), the status and the duration. BoxExpress requests share
- * one request scope, so nothing about them is kept there, and its start event
- * is deliberately not listened to: with no listener BoxExpress skips it.
+ * one request scope, so nothing about them is kept there; its start event is
+ * only used to know which requests are still running.
  *
  * A ColdBox request is named by the route pattern that matched, and an
  * exception ColdBox's own handler caught is reported from here: see
@@ -18,7 +18,7 @@ class {
 	function onRequestStart( data ) {
 		try {
 			if ( server.keyExists( "bxMonitorAgent" ) && server.bxMonitorAgent.isActive() && isWebRequest() ) {
-				server.bxMonitorAgent.requestStarted()
+				server.bxMonitorAgent.requestStarted( uCase( cgi.request_method ) & " " & cgi.script_name )
 			}
 		} catch ( any e ) {
 		}
@@ -32,16 +32,26 @@ class {
 			var agent = server.bxMonitorAgent
 			var coldbox = coldbox().describe()
 			if ( coldbox.isEmpty() ) {
-				agent.requestEnded( scriptRoute() )
+				agent.requestEnded( scriptRoute(), false, responseStatus() )
 				return
 			}
 			var route = len( coldbox.route ) ? coldbox.route : scriptRoute()
-			var failed = responseStatus() >= 500
+			var status = responseStatus()
+			var failed = status >= 500
 			if ( coldbox.keyExists( "exception" ) ) {
 				failed = true
 				agent.captureError( coldbox.exception, { route: route, method: coldbox.method } )
 			}
-			agent.requestEnded( route, failed )
+			agent.requestEnded( route, failed, status )
+		} catch ( any e ) {
+		}
+	}
+
+	function onExpressRequestStart( data ) {
+		try {
+			if ( server.keyExists( "bxMonitorAgent" ) && server.bxMonitorAgent.isActive() ) {
+				server.bxMonitorAgent.expressStarted( arguments.data.req ?: javacast( "null", "" ) )
+			}
 		} catch ( any e ) {
 		}
 	}
@@ -55,9 +65,10 @@ class {
 			server.bxMonitorAgent.requestAnswered( status )
 			var took = arguments.data.durationMs ?: ""
 			if ( !isNumeric( took ) ) {
+				server.bxMonitorAgent.requestGone()
 				return
 			}
-			server.bxMonitorAgent.recordRequest( expressRoute( arguments.data ), took, status >= 500 )
+			server.bxMonitorAgent.recordRequest( expressRoute( arguments.data ), took, status >= 500, status )
 		} catch ( any e ) {
 		}
 	}

@@ -49,6 +49,13 @@ class extends="testbox.system.BaseSpec" {
 					expect( messages( buffer.drain().errors ) ).toBe( [ "a" ] )
 				} )
 
+				it( "reports an unsettled error held under a key that looks like a number", () => {
+					var buffer = make()
+					buffer.hold( "17", { message: "a" } )
+					buffer.releaseStale( 0 )
+					expect( messages( buffer.drain().errors ) ).toBe( [ "a" ] )
+				} )
+
 				it( "keeps the earlier error when the same key holds a second", () => {
 					var buffer = make()
 					buffer.hold( "t1", { message: "a" } )

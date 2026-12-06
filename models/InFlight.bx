@@ -1,0 +1,162 @@
+/**
+ * Requests that have started and not ended, by the thread that runs them, so a
+ * request that hangs shows while it is hanging. begin(), finish() and
+ * addQuery() run on the host app's thread and only touch a map; inspect() runs
+ * on the reporter's thread.
+ *
+ * A request whose end was never announced must not look stuck for ever: one
+ * whose thread has died, or is no longer running any BoxLang code, is dropped.
+ */
+class {
+
+	static {
+		MAX_TRACKED   = 5000
+		IDLE_CHECK_MS = 5000
+		MAX_INSPECTED = 100
+		APP_FRAME     = "boxgenerated."
+		UNMATCHED     = "<unmatched>"
+	}
+
+	function init( required struct settings ) {
+		variables.longMs = max( 0, val( arguments.settings.longRequestMs ?: 30000 ) )
+		variables.ignored = {}
+		var names = arguments.settings.ignoreRoutes ?: []
+		if ( isArray( names ) ) {
+			for ( var name in names ) {
+				if ( isSimpleValue( name ) && len( trim( name ) ) ) {
+					variables.ignored[ lCase( trim( name ) ) ] = true
+				}
+			}
+		}
+		variables.flights = createObject( "java", "java.util.concurrent.ConcurrentHashMap" ).init()
+		variables.everBegan = createObject( "java", "java.util.concurrent.atomic.AtomicBoolean" ).init( false )
+		variables.clock = createObject( "java", "java.lang.System" )
+		variables.threads = createObject( "java", "java.lang.Thread" )
+		return this
+	}
+
+	/** source: a BoxExpress request, whose route pattern is only known once a route has matched. */
+	void function begin( string route = "", any source ) {
+		variables.everBegan.set( true )
+		if ( variables.flights.size() >= static.MAX_TRACKED ) {
+			return
+		}
+		var runner = variables.threads.currentThread()
+		var flight = {
+			runner   : runner,
+			since    : variables.clock.nanoTime(),
+			route    : arguments.route,
+			db       : createObject( "java", "java.util.concurrent.atomic.AtomicLongArray" ).init( javacast( "int", 2 ) ),
+			reported : false
+		}
+		if ( !isNull( arguments.source ) ) {
+			flight.source = arguments.source
+		}
+		variables.flights.put( keyOf( runner ), flight )
+	}
+
+	/** { dbCount, dbMs } for the request this thread was running, or null when it was not being followed. */
+	any function finish() {
+		var flight = variables.flights.remove( keyOf( variables.threads.currentThread() ) )
+		if ( isNull( flight ) ) {
+			return
+		}
+		return { dbCount: int( flight.db.get( javacast( "int", 0 ) ) ), dbMs: flight.db.get( javacast( "int", 1 ) ) / 1000 }
+	}
+
+	void function addQuery( required numeric durationMs ) {
+		var flight = variables.flights.get( keyOf( variables.threads.currentThread() ) )
+		if ( !isNull( flight ) ) {
+			flight.db.incrementAndGet( javacast( "int", 0 ) )
+			flight.db.addAndGet( javacast( "int", 1 ), javacast( "long", arguments.durationMs * 1000 ) )
+		}
+	}
+
+	/** The route of the request this thread is running, or "". */
+	string function currentRoute() {
+		var flight = variables.flights.get( keyOf( variables.threads.currentThread() ) )
+		return isNull( flight ) ? "" : routeOf( flight )
+	}
+
+	/**
+	 * { seen, count, oldestMs, oldestRoute, overdue: [ { route, method, runningMs, stackTrace } ] }
+	 * seen is false until a request has started. A request is in overdue once,
+	 * the first time it is found to have run longer than longRequestMs.
+	 */
+	struct function inspect( numeric idleCheckMs = static.IDLE_CHECK_MS ) {
+		var out = { seen: variables.everBegan.get(), count: 0, oldestMs: 0, oldestRoute: "", overdue: [] }
+		var now = variables.clock.nanoTime()
+		var live = []
+		for ( var pair in variables.flights.entrySet().toArray() ) {
+			var flight = pair.getValue()
+			if ( !flight.runner.isAlive() ) {
+				variables.flights.remove( pair.getKey() )
+				continue
+			}
+			live.append( { key: pair.getKey(), flight: flight, ageMs: ( now - flight.since ) / 1000000 } )
+		}
+		live.sort( ( a, b ) => b.ageMs > a.ageMs ? 1 : ( b.ageMs < a.ageMs ? -1 : 0 ) )
+		var inspected = 0
+		for ( var item in live ) {
+			var route = routeOf( item.flight )
+			if ( variables.ignored.keyExists( lCase( trim( route ) ) ) ) {
+				continue
+			}
+			var isLate = variables.longMs > 0 && item.ageMs >= variables.longMs && !item.flight.reported
+			var frames = javacast( "null", "" )
+			if ( ( isLate || item.ageMs >= arguments.idleCheckMs ) && inspected < static.MAX_INSPECTED ) {
+				inspected++
+				frames = item.flight.runner.getStackTrace()
+				if ( arrayLen( frames ) && !runsAppCode( frames ) ) {
+					variables.flights.remove( item.key )
+					continue
+				}
+			}
+			out.count++
+			if ( out.count == 1 ) {
+				out.oldestMs = int( item.ageMs )
+				out.oldestRoute = route
+			}
+			if ( isLate && !isNull( frames ) ) {
+				item.flight.reported = true
+				out.overdue.append( { route: route, method: listFirst( route, " " ), runningMs: int( item.ageMs ), stackTrace: textOf( frames ) } )
+			}
+		}
+		return out
+	}
+
+	private string function keyOf( required any runner ) {
+		// never a bare number: one does not come back out of a Java map as the string that went in
+		return "t" & arguments.runner.threadId()
+	}
+
+	private string function routeOf( required struct flight ) {
+		if ( arguments.flight.keyExists( "source" ) ) {
+			try {
+				var pattern = toString( arguments.flight.source.routePattern ?: "" )
+				var method = uCase( toString( arguments.flight.source.method ?: "" ) )
+				return trim( method & " " & ( len( pattern ) ? pattern : static.UNMATCHED ) )
+			} catch ( any e ) {
+			}
+		}
+		return arguments.flight.route
+	}
+
+	private boolean function runsAppCode( required any frames ) {
+		for ( var frame in arguments.frames ) {
+			if ( left( frame.getClassName(), len( static.APP_FRAME ) ) == static.APP_FRAME ) {
+				return true
+			}
+		}
+		return false
+	}
+
+	private string function textOf( required any frames ) {
+		var lines = []
+		for ( var frame in arguments.frames ) {
+			lines.append( char( 9 ) & "at " & frame.toString() )
+		}
+		return lines.toList( char( 10 ) )
+	}
+
+}

@@ -45,14 +45,14 @@ class {
 	void function hold( required string key, any exception, struct context = {} ) {
 		try {
 			var entry = copy( arguments.exception ?: javacast( "null", "" ), arguments.context )
-			var earlier = variables.waiting.remove( arguments.key )
+			var earlier = variables.waiting.remove( slot( arguments.key ) )
 			if ( !isNull( earlier ) ) {
 				variables.queue.addLast( earlier.entry )
 			}
 			if ( variables.waiting.size() >= variables.maxErrors ) {
 				variables.queue.addLast( entry )
 			} else {
-				variables.waiting.put( arguments.key, { entry: entry, since: variables.clock.nanoTime() } )
+				variables.waiting.put( slot( arguments.key ), { entry: entry, since: variables.clock.nanoTime() } )
 			}
 			enforceBound()
 		} catch ( any e ) {
@@ -61,7 +61,7 @@ class {
 	}
 
 	void function settle( required string key, required boolean keep ) {
-		var parked = variables.waiting.remove( arguments.key )
+		var parked = variables.waiting.remove( slot( arguments.key ) )
 		if ( !isNull( parked ) && arguments.keep ) {
 			variables.queue.addLast( parked.entry )
 			enforceBound()
@@ -70,9 +70,9 @@ class {
 
 	void function releaseStale( numeric olderThanMs = static.HOLD_MS ) {
 		var cutoff = variables.clock.nanoTime() - arguments.olderThanMs * 1000000
-		for ( var key in variables.waiting.keySet().toArray() ) {
-			var parked = variables.waiting.get( key )
-			if ( !isNull( parked ) && parked.since <= cutoff && variables.waiting.remove( key, parked ) ) {
+		for ( var pair in variables.waiting.entrySet().toArray() ) {
+			var parked = pair.getValue()
+			if ( parked.since <= cutoff && !isNull( variables.waiting.remove( pair.getKey() ) ) ) {
 				variables.queue.addLast( parked.entry )
 			}
 		}
@@ -151,6 +151,11 @@ class {
 			chosen = otherLines.slice( 2, min( otherLines.len() - 1, static.FINGERPRINT_FRAMES ) )
 		}
 		return lCase( hash( arguments.type & char( 10 ) & chosen.toList( char( 10 ) ), "SHA-1" ) )
+	}
+
+	/** A key that looks like a number does not come back out of a Java map as the string that went in. */
+	private string function slot( required string key ) {
+		return "k:" & arguments.key
 	}
 
 	private struct function copy( any exception, required struct context ) {

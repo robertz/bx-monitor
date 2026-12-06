@@ -1,0 +1,42 @@
+class extends="testbox.system.BaseSpec" {
+
+	function durations( required array records ) {
+		return arguments.records.map( ( entry ) => entry.durationMs )
+	}
+
+	function run() {
+
+		describe( "Slowest", () => {
+
+			it( "keeps the slowest few, slowest first", () => {
+				var log = new bxModules.bxMonitor.models.Slowest( 3 )
+				for ( var ms in [ 40, 900, 10, 300, 700, 5 ] ) {
+					log.offer( ms, { name: "r#ms#" } )
+				}
+				var taken = log.take()
+				expect( durations( taken ) ).toBe( [ 900, 700, 300 ] )
+				expect( taken[ 1 ].name ).toBe( "r900" )
+			} )
+
+			it( "is empty after take", () => {
+				var log = new bxModules.bxMonitor.models.Slowest( 3 )
+				log.offer( 10, {} )
+				log.take()
+				expect( log.take() ).toBe( [] )
+			} )
+
+			it( "takes back what could not be sent, still keeping only the slowest", () => {
+				var log = new bxModules.bxMonitor.models.Slowest( 2 )
+				log.offer( 100, {} )
+				var taken = log.take()
+				log.offer( 50, {} )
+				log.offer( 400, {} )
+				log.restore( taken )
+				expect( durations( log.take() ) ).toBe( [ 400, 100 ] )
+			} )
+
+		} )
+
+	}
+
+}

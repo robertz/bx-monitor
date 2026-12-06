@@ -1,0 +1,69 @@
+/**
+ * The slowest few things of the current interval (requests, queries). offer()
+ * runs on the host app's thread, so it never waits: when another thread is in
+ * here the record is skipped.
+ */
+class {
+
+	function init( numeric keep = 5 ) {
+		variables.keep = max( 1, arguments.keep )
+		variables.records = []
+		variables.guard = createObject( "java", "java.util.concurrent.locks.ReentrantLock" ).init()
+		return this
+	}
+
+	void function offer( required numeric durationMs, required struct record ) {
+		if ( !variables.guard.tryLock() ) {
+			return
+		}
+		try {
+			place( arguments.durationMs, arguments.record )
+		} finally {
+			variables.guard.unlock()
+		}
+	}
+
+	/** Slowest first; empty afterwards. */
+	array function take() {
+		variables.guard.lock()
+		try {
+			var taken = variables.records
+			variables.records = []
+			taken.sort( ( a, b ) => b.took > a.took ? 1 : ( b.took < a.took ? -1 : 0 ) )
+			return taken.map( ( entry ) => entry.record )
+		} finally {
+			variables.guard.unlock()
+		}
+	}
+
+	/** Puts back what a failed send took. */
+	void function restore( required array records ) {
+		variables.guard.lock()
+		try {
+			for ( var record in arguments.records ) {
+				place( val( record.durationMs ?: 0 ), record )
+			}
+		} finally {
+			variables.guard.unlock()
+		}
+	}
+
+	private void function place( required numeric durationMs, required struct record ) {
+		arguments.record[ "durationMs" ] = round( arguments.durationMs )
+		var candidate = { took: arguments.durationMs, record: arguments.record }
+		if ( variables.records.len() < variables.keep ) {
+			variables.records.append( candidate )
+			return
+		}
+		var quickest = 1
+		for ( var i = 2; i <= variables.records.len(); i++ ) {
+			if ( variables.records[ i ].took < variables.records[ quickest ].took ) {
+				quickest = i
+			}
+		}
+		if ( arguments.durationMs > variables.records[ quickest ].took ) {
+			variables.records[ quickest ] = candidate
+		}
+	}
+
+}

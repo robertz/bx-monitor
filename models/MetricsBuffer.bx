@@ -19,6 +19,9 @@ class {
 		variables.bucketCount = static.BOUNDS.len() + 1
 		variables.countIndex = variables.bucketCount
 		variables.errorIndex = variables.bucketCount + 1
+		variables.dbCountIndex = variables.bucketCount + 2
+		variables.dbMicrosIndex = variables.bucketCount + 3
+		variables.totalMicrosIndex = variables.bucketCount + 4
 		variables.ignored = {}
 		var names = arguments.settings.ignoreRoutes ?: []
 		if ( isArray( names ) ) {
@@ -32,14 +35,25 @@ class {
 		return this
 	}
 
-	void function record( required string route, required any durationMs, boolean isError = false ) {
+	boolean function isIgnored( required string route ) {
+		return !variables.ignored.isEmpty() && variables.ignored.keyExists( lCase( trim( arguments.route ) ) )
+	}
+
+	/** dbCount, dbMs: the queries this request ran and the time they took. */
+	void function record( required string route, required any durationMs, boolean isError = false, numeric dbCount = 0, numeric dbMs = 0 ) {
 		try {
-			if ( !variables.ignored.isEmpty() && variables.ignored.keyExists( lCase( trim( arguments.route ) ) ) ) {
+			if ( isIgnored( arguments.route ) ) {
 				return
 			}
+			var took = val( arguments.durationMs )
 			var cell = cellFor( variables.current.get(), len( arguments.route ) ? arguments.route : static.UNKNOWN )
-			cell.incrementAndGet( javacast( "int", bucketFor( val( arguments.durationMs ) ) ) )
+			cell.incrementAndGet( javacast( "int", bucketFor( took ) ) )
 			cell.incrementAndGet( javacast( "int", variables.countIndex ) )
+			cell.addAndGet( javacast( "int", variables.totalMicrosIndex ), javacast( "long", took * 1000 ) )
+			if ( arguments.dbCount > 0 ) {
+				cell.addAndGet( javacast( "int", variables.dbCountIndex ), javacast( "long", arguments.dbCount ) )
+				cell.addAndGet( javacast( "int", variables.dbMicrosIndex ), javacast( "long", arguments.dbMs * 1000 ) )
+			}
 			if ( arguments.isError ) {
 				cell.incrementAndGet( javacast( "int", variables.errorIndex ) )
 			}
@@ -74,7 +88,7 @@ class {
 	/** { count, errorCount, p50Ms, p95Ms, byRoute: [ { route, count, errorCount, p95Ms } ] } */
 	struct function summarize( required any raw ) {
 		var total = emptyBuckets()
-		var overflow = { count: 0, errorCount: 0, buckets: emptyBuckets() }
+		var overflow = { count: 0, errorCount: 0, dbCount: 0, dbMicros: 0, totalMicros: 0, buckets: emptyBuckets() }
 		var routes = []
 		for ( var route in arguments.raw.keySet().toArray() ) {
 			var entry = readCell( route, arguments.raw.get( route ) )
@@ -94,25 +108,65 @@ class {
 		var byRoute = []
 		var count = overflow.count
 		var errorCount = overflow.errorCount
+		var dbCount = overflow.dbCount
+		var dbMicros = overflow.dbMicros
 		routes.each( ( entry, index ) => {
 			count += entry.count
 			errorCount += entry.errorCount
+			dbCount += entry.dbCount
+			dbMicros += entry.dbMicros
 			if ( index <= variables.maxRoutes ) {
-				byRoute.append( { route: entry.route, count: entry.count, errorCount: entry.errorCount, p95Ms: percentile( entry.buckets, entry.count, 0.95 ) } )
+				byRoute.append( routeLine( entry.route, entry ) )
 			} else {
 				fold( overflow, entry )
 			}
 		} )
 		if ( overflow.count > 0 ) {
-			byRoute.append( { route: static.OTHER, count: overflow.count, errorCount: overflow.errorCount, p95Ms: percentile( overflow.buckets, overflow.count, 0.95 ) } )
+			byRoute.append( routeLine( static.OTHER, overflow ) )
 		}
-		return {
+		var summary = {
 			count      : count,
 			errorCount : errorCount,
 			p50Ms      : percentile( total, count, 0.5 ),
 			p95Ms      : percentile( total, count, 0.95 ),
 			byRoute    : byRoute
 		}
+		if ( dbCount > 0 ) {
+			summary[ "dbCount" ] = dbCount
+			summary[ "dbMs" ] = round( dbMicros / 1000 )
+		}
+		return summary
+	}
+
+	/** For a buffer that times something other than requests: { count, totalMs, p95Ms, byName: [ { name, count, totalMs, p95Ms } ] } */
+	struct function summarizeTimings( required any raw ) {
+		var total = emptyBuckets()
+		var count = 0
+		var totalMicros = 0
+		var byName = []
+		for ( var name in arguments.raw.keySet().toArray() ) {
+			var entry = readCell( name, arguments.raw.get( name ) )
+			addBuckets( total, entry.buckets )
+			count += entry.count
+			totalMicros += entry.totalMicros
+			byName.append( { name: name, count: entry.count, totalMs: round( entry.totalMicros / 1000 ), p95Ms: percentile( entry.buckets, entry.count, 0.95 ) } )
+		}
+		byName.sort( ( a, b ) => {
+			if ( a.count != b.count ) {
+				return b.count > a.count ? 1 : -1
+			}
+			return compare( a.name, b.name )
+		} )
+		return { count: count, totalMs: round( totalMicros / 1000 ), p95Ms: percentile( total, count, 0.95 ), byName: byName }
+	}
+
+	private struct function routeLine( required string route, required struct entry ) {
+		var line = { route: arguments.route, count: arguments.entry.count, errorCount: arguments.entry.errorCount, p95Ms: percentile( arguments.entry.buckets, arguments.entry.count, 0.95 ) }
+		if ( arguments.entry.dbCount > 0 ) {
+			line[ "dbCount" ] = arguments.entry.dbCount
+			line[ "dbMs" ] = round( arguments.entry.dbMicros / 1000 )
+		}
+		return line
 	}
 
 	private any function newState() {
@@ -125,7 +179,7 @@ class {
 			return cell
 		}
 		var key = arguments.state.size() >= variables.maxTracked ? static.OTHER : arguments.route
-		var fresh = createObject( "java", "java.util.concurrent.atomic.AtomicLongArray" ).init( javacast( "int", variables.bucketCount + 2 ) )
+		var fresh = createObject( "java", "java.util.concurrent.atomic.AtomicLongArray" ).init( javacast( "int", variables.bucketCount + 5 ) )
 		var existing = arguments.state.putIfAbsent( key, fresh )
 		return isNull( existing ) ? fresh : existing
 	}
@@ -154,6 +208,9 @@ class {
 			route      : arguments.route,
 			count      : int( arguments.cell.get( javacast( "int", variables.countIndex ) ) ),
 			errorCount : int( arguments.cell.get( javacast( "int", variables.errorIndex ) ) ),
+			dbCount    : int( arguments.cell.get( javacast( "int", variables.dbCountIndex ) ) ),
+			dbMicros   : arguments.cell.get( javacast( "int", variables.dbMicrosIndex ) ),
+			totalMicros: arguments.cell.get( javacast( "int", variables.totalMicrosIndex ) ),
 			buckets    : buckets
 		}
 	}
@@ -167,6 +224,9 @@ class {
 	private void function fold( required struct into, required struct entry ) {
 		arguments.into.count += arguments.entry.count
 		arguments.into.errorCount += arguments.entry.errorCount
+		arguments.into.dbCount += arguments.entry.dbCount
+		arguments.into.dbMicros += arguments.entry.dbMicros
+		arguments.into.totalMicros += arguments.entry.totalMicros
 		addBuckets( arguments.into.buckets, arguments.entry.buckets )
 	}
 

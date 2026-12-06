@@ -13,6 +13,9 @@ class {
 	function init( required struct settings, any log, string agentVersion = "0.1.0" ) {
 		variables.log = arguments.log ?: javacast( "null", "" )
 		variables.captureErrors = arguments.settings.captureErrors ?: true
+		variables.captureQueries = arguments.settings.captureQueries ?: true
+		variables.slowRequestMs = max( 0, val( arguments.settings.slowRequestMs ?: 1000 ) )
+		variables.slowQueryMs = max( 0, val( arguments.settings.slowQueryMs ?: 500 ) )
 		variables.reason = ""
 		if ( !( arguments.settings.enabled ?: true ) ) {
 			variables.reason = "enabled is false"
@@ -36,6 +39,10 @@ class {
 			variables.errors = new ErrorBuffer( arguments.settings, new Redactor( arguments.settings ) )
 			variables.transport = new Transport( arguments.settings )
 			variables.checks = new Checks( arguments.settings, new Redactor( arguments.settings ) )
+			variables.inFlight = new InFlight( arguments.settings )
+			variables.slowRequests = new Slowest()
+			variables.slowQueries = new Slowest()
+			variables.queryMetrics = new MetricsBuffer( { maxRoutesPerHeartbeat: 20 } )
 			variables.sender = new Reporter(
 				settings     = arguments.settings,
 				identity     = new AgentIdentity( arguments.settings, arguments.log ?: javacast( "null", "" ) ),
@@ -44,7 +51,8 @@ class {
 				checks       = variables.checks,
 				transport    = variables.transport,
 				log          = arguments.log ?: javacast( "null", "" ),
-				agentVersion = arguments.agentVersion
+				agentVersion = arguments.agentVersion,
+				insight      = { inFlight: variables.inFlight, slowRequests: variables.slowRequests, queryMetrics: variables.queryMetrics, slowQueries: variables.slowQueries }
 			)
 		}
 		return this
@@ -196,20 +204,22 @@ class {
 		}
 	}
 
-	void function requestStarted() {
+	/** label: what to call the request while it runs, before its route is known. */
+	void function requestStarted( string label = "" ) {
 		if ( !variables.active ) {
 			return
 		}
 		try {
 			if ( !request.keyExists( static.STARTED_KEY ) ) {
 				request[ static.STARTED_KEY ] = variables.clock.nanoTime()
+				variables.inFlight.begin( arguments.label )
 			}
 		} catch ( any e ) {
 		}
 	}
 
 	/** Records the request once: a second call for the same request does nothing. */
-	void function requestEnded( string route = "", boolean isError = false ) {
+	void function requestEnded( string route = "", boolean isError = false, numeric status = 0 ) {
 		if ( !variables.active ) {
 			return
 		}
@@ -219,24 +229,85 @@ class {
 			}
 			var startedAt = request[ static.STARTED_KEY ]
 			request.delete( static.STARTED_KEY )
-			variables.metrics.record(
-				arguments.route,
-				( variables.clock.nanoTime() - startedAt ) / 1000000,
-				arguments.isError
-			)
+			tally( arguments.route, ( variables.clock.nanoTime() - startedAt ) / 1000000, arguments.isError, arguments.status )
+		} catch ( any e ) {
+		}
+	}
+
+	/** For a host that announces its own requests (BoxExpress): req is its request object. */
+	void function expressStarted( any req ) {
+		if ( !variables.active ) {
+			return
+		}
+		try {
+			variables.inFlight.begin( "", arguments.req ?: javacast( "null", "" ) )
+		} catch ( any e ) {
+		}
+	}
+
+	/** The request on this thread is over and there is nothing to record for it. */
+	void function requestGone() {
+		if ( !variables.active ) {
+			return
+		}
+		try {
+			variables.inFlight.finish()
 		} catch ( any e ) {
 		}
 	}
 
 	/** For a host that times its own requests (BoxExpress). */
-	void function recordRequest( string route = "", numeric durationMs = 0, boolean isError = false ) {
+	void function recordRequest( string route = "", numeric durationMs = 0, boolean isError = false, numeric status = 0 ) {
 		if ( !variables.active ) {
 			return
 		}
 		try {
-			variables.metrics.record( arguments.route, max( arguments.durationMs, 0 ), arguments.isError )
+			tally( arguments.route, max( arguments.durationMs, 0 ), arguments.isError, arguments.status )
 		} catch ( any e ) {
 		}
+	}
+
+	/** sql: as it was written, never with parameter values in it. */
+	void function recordQuery( string datasource = "", numeric durationMs = 0, string sql = "" ) {
+		if ( !variables.active || !variables.captureQueries ) {
+			return
+		}
+		try {
+			var took = max( arguments.durationMs, 0 )
+			variables.queryMetrics.record( arguments.datasource, took )
+			variables.inFlight.addQuery( took )
+			if ( variables.slowQueryMs > 0 && took >= variables.slowQueryMs ) {
+				var slow = { "sql": left( arguments.sql, 4000 ), "datasource": arguments.datasource, "occurredAt": moment() }
+				var route = variables.inFlight.currentRoute()
+				if ( len( route ) ) {
+					slow[ "route" ] = route
+				}
+				variables.slowQueries.offer( took, slow )
+			}
+		} catch ( any e ) {
+		}
+	}
+
+	private void function tally( required string route, required numeric durationMs, required boolean isError, required numeric status ) {
+		var ran = variables.inFlight.finish()
+		var dbCount = isNull( ran ) ? 0 : ran.dbCount
+		var dbMs = isNull( ran ) ? 0 : ran.dbMs
+		variables.metrics.record( arguments.route, arguments.durationMs, arguments.isError, dbCount, dbMs )
+		if ( variables.slowRequestMs > 0 && arguments.durationMs >= variables.slowRequestMs && !variables.metrics.isIgnored( arguments.route ) ) {
+			var slow = { "route": arguments.route, "occurredAt": moment() }
+			if ( arguments.status > 0 ) {
+				slow[ "status" ] = int( arguments.status )
+			}
+			if ( dbCount > 0 ) {
+				slow[ "dbCount" ] = dbCount
+				slow[ "dbMs" ] = round( dbMs )
+			}
+			variables.slowRequests.offer( arguments.durationMs, slow )
+		}
+	}
+
+	private string function moment() {
+		return createObject( "java", "java.time.Instant" ).now().truncatedTo( createObject( "java", "java.time.temporal.ChronoUnit" ).SECONDS ).toString()
 	}
 
 	private string function threadKey() {

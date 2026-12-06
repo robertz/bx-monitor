@@ -1,0 +1,93 @@
+class extends="testbox.system.BaseSpec" {
+
+	function make( struct overrides = {} ) {
+		var settings = { longRequestMs: 30000, ignoreRoutes: [] }
+		settings.append( arguments.overrides, true )
+		return new bxModules.bxMonitor.models.InFlight( settings )
+	}
+
+	function run() {
+
+		describe( "InFlight", () => {
+
+			it( "says nothing until a request has started", () => {
+				expect( make().inspect().seen ).toBeFalse()
+			} )
+
+			it( "counts a request between its start and its end", () => {
+				var flights = make()
+				flights.begin( "GET /a" )
+				var during = flights.inspect()
+				expect( during.seen ).toBeTrue()
+				expect( during.count ).toBe( 1 )
+				expect( during.oldestRoute ).toBe( "GET /a" )
+				flights.finish()
+				expect( flights.inspect().count ).toBe( 0 )
+			} )
+
+			it( "names a BoxExpress request by the pattern it has matched so far", () => {
+				var flights = make()
+				var req = { method: "get", routePattern: "" }
+				flights.begin( "", req )
+				expect( flights.inspect().oldestRoute ).toBe( "GET <unmatched>" )
+				req.routePattern = "/feeds/:id"
+				expect( flights.inspect().oldestRoute ).toBe( "GET /feeds/:id" )
+			} )
+
+			it( "gives the queries a request ran when it ends", () => {
+				var flights = make()
+				flights.begin( "GET /a" )
+				flights.addQuery( 12 )
+				flights.addQuery( 30.5 )
+				var done = flights.finish()
+				expect( done.dbCount ).toBe( 2 )
+				expect( done.dbMs ).toBe( 42.5 )
+				expect( isNull( flights.finish() ) ).toBeTrue()
+			} )
+
+			it( "ignores a query when no request is running on the thread", () => {
+				var flights = make()
+				flights.addQuery( 12 )
+				expect( flights.currentRoute() ).toBe( "" )
+			} )
+
+			it( "forgets a request whose thread has gone back to idle without ending it", () => {
+				var flights = make()
+				runAsync( () => flights.begin( "GET /gone" ) ).get()
+				flights.begin( "GET /here" )
+				var now = flights.inspect( 0 )
+				expect( now.count ).toBe( 1 )
+				expect( now.oldestRoute ).toBe( "GET /here" )
+			} )
+
+			it( "leaves an ignored route out", () => {
+				var flights = make( { ignoreRoutes: [ "GET /events" ] } )
+				flights.begin( "GET /events" )
+				expect( flights.inspect().count ).toBe( 0 )
+			} )
+
+			it( "reports a request that has run too long, once, with where its thread is", () => {
+				var flights = make( { longRequestMs: 1 } )
+				flights.begin( "GET /slow" )
+				sleep( 15 )
+				var stuck = flights.inspect().overdue
+				expect( stuck.len() ).toBe( 1 )
+				expect( stuck[ 1 ].route ).toBe( "GET /slow" )
+				expect( stuck[ 1 ].method ).toBe( "GET" )
+				expect( stuck[ 1 ].runningMs ).toBeGTE( 1 )
+				expect( stuck[ 1 ].stackTrace ).toInclude( "at boxgenerated." )
+				expect( flights.inspect().overdue.len() ).toBe( 0 )
+			} )
+
+			it( "reports no long request when longRequestMs is 0", () => {
+				var flights = make( { longRequestMs: 0 } )
+				flights.begin( "GET /slow" )
+				sleep( 5 )
+				expect( flights.inspect().overdue.len() ).toBe( 0 )
+			} )
+
+		} )
+
+	}
+
+}

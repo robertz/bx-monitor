@@ -1,0 +1,55 @@
+/**
+ * Times queries from the runtime's postQueryExecute. Only the SQL as it was
+ * written is taken (pendingQuery.getOriginalSql()): the event's own sql has
+ * the parameter values put into it. A query of queries has no datasource and
+ * is not database time, so it is not counted.
+ */
+class {
+
+	function configure() {
+	}
+
+	function postQueryExecute( data ) {
+		try {
+			if ( !server.keyExists( "bxMonitorAgent" ) || !server.bxMonitorAgent.isActive() ) {
+				return
+			}
+			var took = arguments.data.executionTime ?: ""
+			if ( !isNumeric( took ) ) {
+				return
+			}
+			var pending = arguments.data.pendingQuery ?: javacast( "null", "" )
+			var name = ""
+			var written = ""
+			if ( !isNull( pending ) ) {
+				var source = pending.getDataSource()
+				if ( isNull( source ) || ( isStruct( source ) && !isObject( source ) ) ) {
+					return
+				}
+				name = nameOf( source )
+				try {
+					written = toString( pending.getOriginalSql() )
+				} catch ( any e ) {
+				}
+			}
+			server.bxMonitorAgent.recordQuery( name, took, written )
+		} catch ( any e ) {
+		}
+	}
+
+	private string function nameOf( required any source ) {
+		try {
+			if ( arguments.source.getConfiguration().onTheFly ?: false ) {
+				return "<inline>"
+			}
+		} catch ( any e ) {
+		}
+		try {
+			var given = arguments.source.getOriginalName()
+			return isSimpleValue( given ) ? toString( given ) : toString( given.getName() )
+		} catch ( any e ) {
+			return ""
+		}
+	}
+
+}
