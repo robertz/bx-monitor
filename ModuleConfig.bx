@@ -38,6 +38,8 @@ class {
 			maxStackFrames        : 40,
 			maxBufferedErrors     : 500,
 			maxRoutesPerHeartbeat : 50,
+			// route names as the dashboard shows them, e.g. "GET /events": not counted, not timed
+			ignoreRoutes          : [],
 			// "": <BoxLang home>/bx-monitor/agent-id; under CommandBox, the server's folder
 			agentIdFile           : ""
 		};

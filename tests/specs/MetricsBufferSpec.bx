@@ -28,6 +28,30 @@ class extends="testbox.system.BaseSpec" {
 				expect( summary.errorCount ).toBe( 1 )
 			} )
 
+			it( "leaves an ignored route out of the counts and the percentiles", () => {
+				var buffer = new bxModules.bxMonitor.models.MetricsBuffer( { ignoreRoutes: [ "GET /stream", " get /Other/:id " ] } )
+				recordMany( buffer, "GET /a", 10, 10 )
+				recordMany( buffer, "GET /stream", 10, 60000 )
+				buffer.record( "GET /other/:id", 60000, true )
+				var summary = buffer.summarize( buffer.take() )
+				expect( summary.count ).toBe( 10 )
+				expect( summary.errorCount ).toBe( 0 )
+				expect( summary.p95Ms ).toBe( 10 )
+				expect( summary.byRoute.map( ( entry ) => entry.route ) ).toBe( [ "GET /a" ] )
+			} )
+
+			it( "records nothing when every request was to an ignored route", () => {
+				var buffer = new bxModules.bxMonitor.models.MetricsBuffer( { ignoreRoutes: [ "GET /stream" ] } )
+				buffer.record( "GET /stream", 60000 )
+				expect( isNull( buffer.take() ) ).toBeTrue()
+			} )
+
+			it( "ignores nothing when ignoreRoutes is not a list of names", () => {
+				var buffer = new bxModules.bxMonitor.models.MetricsBuffer( { ignoreRoutes: { a: 1 } } )
+				buffer.record( "GET /a", 5 )
+				expect( buffer.summarize( buffer.take() ).count ).toBe( 1 )
+			} )
+
 			it( "computes p50 and p95 on a known set", () => {
 				var buffer = make()
 				recordMany( buffer, "GET /a", 90, 10 )

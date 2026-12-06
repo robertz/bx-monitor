@@ -19,12 +19,24 @@ class {
 		variables.bucketCount = static.BOUNDS.len() + 1
 		variables.countIndex = variables.bucketCount
 		variables.errorIndex = variables.bucketCount + 1
+		variables.ignored = {}
+		var names = arguments.settings.ignoreRoutes ?: []
+		if ( isArray( names ) ) {
+			for ( var name in names ) {
+				if ( isSimpleValue( name ) && len( trim( name ) ) ) {
+					variables.ignored[ lCase( trim( name ) ) ] = true
+				}
+			}
+		}
 		variables.current = createObject( "java", "java.util.concurrent.atomic.AtomicReference" ).init( newState() )
 		return this
 	}
 
 	void function record( required string route, required any durationMs, boolean isError = false ) {
 		try {
+			if ( !variables.ignored.isEmpty() && variables.ignored.keyExists( lCase( trim( arguments.route ) ) ) ) {
+				return
+			}
 			var cell = cellFor( variables.current.get(), len( arguments.route ) ? arguments.route : static.UNKNOWN )
 			cell.incrementAndGet( javacast( "int", bucketFor( val( arguments.durationMs ) ) ) )
 			cell.incrementAndGet( javacast( "int", variables.countIndex ) )

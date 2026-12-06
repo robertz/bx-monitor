@@ -15,6 +15,7 @@ class extends="testbox.system.BaseSpec" {
 				expect( settings.redactKeys ).toBe( [ "password", "passwd", "secret", "token", "apikey", "api_key", "authorization", "cookie", "session", "ssn" ] )
 				expect( settings.maxBufferedErrors ).toBe( 500 )
 				expect( settings.maxRoutesPerHeartbeat ).toBe( 50 )
+				expect( settings.ignoreRoutes ).toBe( [] )
 				expect( settings.maxStackFrames ).toBe( 40 )
 				expect( settings.datasourceCheckSql ).toBe( "SELECT 1" )
 				expect( settings.diskDegradedPct ).toBe( 10 )

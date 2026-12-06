@@ -73,6 +73,7 @@ Use `${env.NAME}` or `${env.NAME:default}` with a non-empty default. BoxLang 1.1
 | `maxStackFrames` | `40` | Stack traces are cut to this many lines. |
 | `maxBufferedErrors` | `500` | Errors held between heartbeats. When full, the oldest is dropped and counted. |
 | `maxRoutesPerHeartbeat` | `50` | The busiest routes are listed; the rest are summed as `<other>`. |
+| `ignoreRoutes` | `[]` | Routes whose requests are not counted or timed, by the name the dashboard shows (`"GET /events"`; letter case is ignored). For a response that stays open, such as a server-sent event stream: its minutes-long duration would otherwise become the server's p95. Errors on these routes are still reported. |
 | `agentIdFile` | `""` | Where the agent id is kept. Empty means `<BoxLang home>/bx-monitor/agent-id`, or under CommandBox the server's folder (see [Agent id](#agent-id)). |
 
 ## See exactly what is sent
