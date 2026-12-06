@@ -1,6 +1,6 @@
 # Changelog
 
-**Unreleased**
+**0.2.2**
 
 - `ignoreRoutes`: routes whose requests are left out of the request counts and percentiles. A response that stays open (a server-sent event stream) was timed like any other request, so one open stream could set the whole server's p95 to 60 seconds.
 
