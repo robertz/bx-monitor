@@ -178,7 +178,7 @@ Both functions do nothing when the module is disabled and never throw, whatever 
 ## How it works
 
 - **One background thread** runs the reporting loop, and no request thread ever touches the network. `onRuntimeStart` starts the loop. The module's `onUnload`, or a JVM shutdown hook when the process is stopped by a signal without unloading its modules (a BoxExpress app), stops it, waits up to a second for a cycle that is under way, and sends the goodbye with a 2 second limit; nothing is sent after the goodbye.
-- **Your request threads only write to memory.** The runtime's `onRequestStart` / `onRequestEnd` / `onError` events, or BoxExpress's `onExpressRequestEnd` / `onExpressError` in a BoxExpress app, add to a per-route histogram and a bounded error queue. Every one of those calls is wrapped so nothing it does can throw into your app. Redacting and fingerprinting an error happens later, on the background thread.
+- **Your request threads only write to memory.** The runtime's `onRequestStart` / `onRequestEnd` / `onError` events (reading ColdBox's request context when there is one), or BoxExpress's `onExpressRequestEnd` / `onExpressError` in a BoxExpress app, add to a per-route histogram and a bounded error queue. Every one of those calls is wrapped so nothing it does can throw into your app. Redacting and fingerprinting an error happens later, on the background thread.
 - **Bounded memory.** Request timings are a fixed-size histogram per route, never a list of requests. At most ten times `maxRoutesPerHeartbeat` routes are tracked; more are counted as `<other>`. At most `maxBufferedErrors` errors are held.
 - **Collector down?** The wait between attempts doubles from 5 seconds to a 5 minute cap. Request stats for the missed intervals are merged into the next heartbeat that gets through; errors wait in their queue. Your app is not told and does not notice.
 - **Collector answers** `409` (it no longer knows this server): register again, resend. `401` or `426`: logged once at ERROR, then retried every 5 minutes. `413`: resent without error bodies, then without errors.
@@ -203,6 +203,7 @@ On BoxLang 1.19.0 (`scripts/e2e.sh` runs this against MiniServer):
 - CLI scripts also announce request events; they are not counted as requests.
 - Listening for BoxExpress's events when BoxExpress isn't installed is harmless.
 - On boxlang-express 0.2.32 (`scripts/e2e-boxexpress.sh`): requests arrive under their route pattern, concurrent ones are all counted, thrown errors arrive redacted, and `SIGTERM` sends the goodbye.
+- On CommandBox 6.3.5 with BoxLang 1.20.0 and a ColdBox 8.2 app: `runtimeType` is `commandbox`, registration, heartbeats and checks arrive, requests arrive under their ColdBox route pattern, errors ColdBox's handler caught arrive redacted, and `box server stop` sends the goodbye.
 
 ## BoxExpress
 
@@ -213,6 +214,15 @@ A [BoxExpress](https://github.com/robertz/boxlang-express) request never fires t
 - A request counts as an error when the status sent is 500 or above.
 - An error is reported unless the request it belongs to was answered with a `4xx`. A handler that throws a "not found" or a validation error for your error handler to turn into a `404` or a `400` is the app saying no, not the app failing, so nothing is sent for it; the request is still counted, by its status. To report one of those anyway, call `monitorCaptureException()` in the error handler. An error whose request never ends (one thrown in a WebSocket route's `use` middleware) is reported about ten seconds later. An error raised after the response went out (a client that hung up mid-download arrives this way) has `responseSent: true` in its context.
 - WebSocket upgrades and messages announce no request events, so they are not counted.
+
+## ColdBox
+
+ColdBox sends every request through one template and answers exceptions with its own handler, so the runtime's `onError` never sees them. When ColdBox has handled a request, the module reads what it leaves in the request scope at `onRequestEnd` instead. Nothing needs configuring.
+
+- A request is named by the route pattern that matched (`GET /users/:id`), not its path. A route from a module carries the module's name: `GET /api/:id [cbapi]`. A request no route pattern matched (the default event at `/`, or `index.bxm?event=...`) keeps the script path, `GET /index.bxm`.
+- An exception ColdBox's handler caught (`prc.exception`) is reported, redacted, with the route and method as its context, and the request counts as an error.
+- A request answered with a status of 500 or above also counts as an error, with or without an exception.
+- An error your exception handler itself throws reaches the runtime's `onError` as before, under the script path.
 
 ## Agent id
 
@@ -225,14 +235,14 @@ On an ephemeral filesystem that is writable (most containers), the file is writt
 ## Limitations
 
 - p50 and p95 are the upper bound of a histogram bucket (a 12 ms request reports as 15 ms), not exact values.
-- Without BoxExpress's events, a route is the HTTP method and script path (`GET /index.bxm`), so an app that puts ids in the path produces many routes; the route cap keeps that bounded.
+- Outside BoxExpress and ColdBox, a route is the HTTP method and script path (`GET /index.bxm`), so an app that puts ids in the path produces many routes; the route cap keeps that bounded.
 - A request for a missing template raises `onError` in BoxLang, so it is counted and reported as an error.
 - Datasource checks run on a background thread, outside any application, so only datasources defined in `boxlang.json` can be checked. One defined only in an `Application.bx` reports `down` with a detail saying so (checked on MiniServer). See [Checks](#checks) for how to check one of those.
 - A `4xx` the protocol doesn't name (a `400`, say) means the collector will never take that heartbeat, so its errors and request stats are discarded, the errors are counted in the next `droppedErrors`, and a WARN line carries the collector's answer. `408`, `429` and `5xx` are retried with the data kept.
 - If building a heartbeat fails, what was taken from the buffers is put back; after three failures in a row it is discarded instead, in case that data is the cause.
 - A short CLI script registers on every run. Set `enabled` to `false` for CLI use if that is noise.
-- `runtimeType` is `miniserver`, `commandbox`, `cli`, `servlet`, `lambda` or `unknown`. Only `miniserver` and `cli` have been checked on a real runtime.
-- CommandBox, servlet containers and Lambda have not been tested.
+- `runtimeType` is `miniserver`, `commandbox`, `cli`, `servlet`, `lambda` or `unknown`. Only `miniserver`, `commandbox` and `cli` have been checked on a real runtime.
+- Other servlet containers and Lambda have not been tested.
 
 ## Development
 

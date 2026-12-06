@@ -1,0 +1,21 @@
+/**
+ * Stands in for ColdBox's RequestContext as it is left in
+ * request.cb_requestContext once ColdBox has handled a request.
+ */
+class {
+
+	function init( struct prc = {}, string method = "GET" ) {
+		variables.prc = arguments.prc
+		variables.method = arguments.method
+		return this
+	}
+
+	struct function getPrivateCollection() {
+		return variables.prc
+	}
+
+	string function getHTTPMethod() {
+		return variables.method
+	}
+
+}

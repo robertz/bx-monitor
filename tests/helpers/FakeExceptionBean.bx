@@ -1,0 +1,13 @@
+/** Stands in for coldbox.system.web.context.ExceptionBean. */
+class {
+
+	function init( any thrown ) {
+		variables.thrown = arguments.thrown
+		return this
+	}
+
+	struct function getMemento() {
+		return { "exceptionStruct" : variables.thrown, "extraMessage" : "", "extraInfo" : "" }
+	}
+
+}

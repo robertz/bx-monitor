@@ -1,5 +1,9 @@
 # Changelog
 
+**Unreleased**
+
+- ColdBox: a request is named by the route pattern that matched (`GET /users/:id`), and an exception ColdBox's own handler caught is reported and counts the request as an error. A ColdBox request answered with `5xx` counts as an error. Verified on CommandBox 6.3.5 with BoxLang 1.20.0.
+
 **0.1.1**
 
 - BoxExpress: an error whose request was answered with a `4xx` is no longer reported. The error waits for its request's end event; one whose request never ends is reported after ten seconds.

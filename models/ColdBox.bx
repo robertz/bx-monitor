@@ -1,0 +1,57 @@
+/**
+ * Reads what ColdBox leaves in request.cb_requestContext once it has handled
+ * a request: the route pattern that matched (prc.currentRoute) and an
+ * exception its own handler caught (prc.exception). ColdBox answers that
+ * exception itself, so the runtime's onError never sees it.
+ */
+class {
+
+	/**
+	 * {} when ColdBox did not handle this request. Otherwise
+	 * { route, method } plus exception when its handler caught one;
+	 * route is "" when no route pattern matched.
+	 */
+	struct function describe() {
+		try {
+			if ( !request.keyExists( "cb_requestContext" ) ) {
+				return {}
+			}
+			var event = request.cb_requestContext
+			if ( !isObject( event ) ) {
+				return {}
+			}
+			var prc = event.getPrivateCollection()
+			var method = uCase( toString( event.getHTTPMethod() ) )
+			var out = { route: routeName( method, prc ), method: method }
+			var caught = prc.exception ?: javacast( "null", "" )
+			if ( !isNull( caught ) ) {
+				out[ "exception" ] = unwrap( caught )
+			}
+			return out
+		} catch ( any e ) {
+			return {}
+		}
+	}
+
+	private string function routeName( required string method, required struct prc ) {
+		var pattern = toString( arguments.prc.currentRoute ?: "" )
+		if ( !len( pattern ) ) {
+			return ""
+		}
+		var name = arguments.method & " /" & reReplace( pattern, "^/+|/+$", "", "all" )
+		var module = toString( arguments.prc.currentRoutedModule ?: "" )
+		return len( module ) ? name & " [" & module & "]" : name
+	}
+
+	/** ColdBox wraps what was thrown in an ExceptionBean. */
+	private any function unwrap( required any caught ) {
+		if ( isObject( arguments.caught ) && structKeyExists( arguments.caught, "getMemento" ) ) {
+			var memento = arguments.caught.getMemento()
+			if ( isStruct( memento ) && memento.keyExists( "exceptionStruct" ) ) {
+				return memento.exceptionStruct
+			}
+		}
+		return arguments.caught
+	}
+
+}

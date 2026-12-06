@@ -5,6 +5,10 @@
  * (GET /users/:id), the status and the duration. BoxExpress requests share
  * one request scope, so nothing about them is kept there, and its start event
  * is deliberately not listened to: with no listener BoxExpress skips it.
+ *
+ * A ColdBox request is named by the route pattern that matched, and an
+ * exception ColdBox's own handler caught is reported from here: see
+ * models/ColdBox.bx.
  */
 class {
 
@@ -22,9 +26,22 @@ class {
 
 	function onRequestEnd( data ) {
 		try {
-			if ( server.keyExists( "bxMonitorAgent" ) && server.bxMonitorAgent.isActive() ) {
-				server.bxMonitorAgent.requestEnded( scriptRoute() )
+			if ( !server.keyExists( "bxMonitorAgent" ) || !server.bxMonitorAgent.isActive() ) {
+				return
 			}
+			var agent = server.bxMonitorAgent
+			var coldbox = coldbox().describe()
+			if ( coldbox.isEmpty() ) {
+				agent.requestEnded( scriptRoute() )
+				return
+			}
+			var route = len( coldbox.route ) ? coldbox.route : scriptRoute()
+			var failed = responseStatus() >= 500
+			if ( coldbox.keyExists( "exception" ) ) {
+				failed = true
+				agent.captureError( coldbox.exception, { route: route, method: coldbox.method } )
+			}
+			agent.requestEnded( route, failed )
 		} catch ( any e ) {
 		}
 	}
@@ -42,6 +59,21 @@ class {
 			}
 			server.bxMonitorAgent.recordRequest( expressRoute( arguments.data ), took, status >= 500 )
 		} catch ( any e ) {
+		}
+	}
+
+	private any function coldbox() {
+		if ( !variables.keyExists( "coldboxReader" ) ) {
+			variables.coldboxReader = new bxModules.bxMonitor.models.ColdBox()
+		}
+		return variables.coldboxReader
+	}
+
+	private numeric function responseStatus() {
+		try {
+			return val( getPageContext().getResponse().getStatus() )
+		} catch ( any e ) {
+			return 0
 		}
 	}
 
