@@ -79,6 +79,20 @@ app.get( "/db/:id", ( req, res ) => {
 	var found = queryExecute( "SELECT * FROM things WHERE name = 'secret-literal' AND id > 0", [], { datasource: things } )
 	res.json( { rows: found.recordCount } )
 } )
+app.get( "/dberror", ( req, res ) => {
+	try {
+		queryExecute( "SELECT nope FROM things WHERE name = 'secret-literal'", [], { datasource: things } )
+	} catch ( any e ) {
+	}
+	try {
+		transaction {
+			queryExecute( "INSERT INTO things VALUES ( 99, 'secret-literal' )", [], { datasource: things } )
+			throw( message = "undo" )
+		}
+	} catch ( any e ) {
+	}
+	res.json( { tried: true } )
+} )
 app.get( "/boom", ( req, res ) => {
 	throw( type = "Demo.Failure", message = "boom password=hunter2", detail = "GET /x?token=abc123" )
 } )
@@ -138,6 +152,7 @@ if [[ "$HAS_DB" == 1 ]]; then
 	for i in 1 2 3; do
 		curl -s -m 5 "http://127.0.0.1:$WEB_PORT/db/$i"; echo
 	done
+	curl -s -m 5 "http://127.0.0.1:$WEB_PORT/dberror"; echo
 fi
 sleep 8
 kill "$SERVER_PID"
@@ -156,7 +171,8 @@ status=0
 for wanted in "POST /api/v1/register" "POST /api/v1/heartbeat" "POST /api/v1/deregister" \
 	"GET /feeds/:id" "GET /boom" "GET /handled" "GET <unmatched>" "Demo.Failure" \
 	"e2e-build-7" "gcCount" "inFlight" "slowest" "GET /slow" "bx-monitor.LongRequest" "GET /stuck" \
-	'"byHost"' '"127.0.0.1:1"' '"path" : "/slow"' '"byTask"' '"E2EScheduler"' "Demo.TaskFailure"; do
+	'"byHost"' '"127.0.0.1:1"' '"path" : "/slow"' '"byTask"' '"E2EScheduler"' "Demo.TaskFailure" \
+	'"threads"' '"os"' '"fingerprint"' '"status4xx"' '"status5xx"'; do
 	if grep -qF "$wanted" "$WORK/collector.log"; then
 		echo "ok: $wanted"
 	else
@@ -165,7 +181,8 @@ for wanted in "POST /api/v1/register" "POST /api/v1/heartbeat" "POST /api/v1/der
 	fi
 done
 if [[ "$HAS_DB" == 1 ]]; then
-	for wanted in '"queries"' '"dbCount"' "<inline>" "GET /db/:id" "FROM things WHERE name = ?"; do
+	for wanted in '"queries"' '"dbCount"' "<inline>" "GET /db/:id" "FROM things WHERE name = ?" \
+		'"connectionPools"' '"failed"' "SELECT nope FROM things WHERE name = ?" '"rollbacks"'; do
 		if grep -qF "$wanted" "$WORK/collector.log"; then
 			echo "ok: $wanted"
 		else

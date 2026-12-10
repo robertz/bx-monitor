@@ -49,9 +49,11 @@ class {
 	}
 }
 BX
+echo '<bx:script>writeLog( text = "card 4111111111111111 declined", type = "error", log = "payments" ); writeLog( text = "slow upstream", type = "warning" ); echo( "logged" )</bx:script>' > "$WORK/web/logs.bxm"
+echo '<bx:script>bx:header statusCode=404; echo( "gone" )</bx:script>' > "$WORK/web/gone.bxm"
 echo '<bx:script>schedulerStart( "E2EScheduler", "E2EScheduler", true ); echo( "started" )</bx:script>' > "$WORK/web/tasks.bxm"
 
-boxlang examples/stub-collector.bxs "$COLLECTOR_PORT" 5 > "$WORK/collector.log" 2>&1 &
+STUB_ASK_THREAD_DUMP=1 boxlang examples/stub-collector.bxs "$COLLECTOR_PORT" 5 > "$WORK/collector.log" 2>&1 &
 COLLECTOR_PID=$!
 BX_MONITOR_URL="http://127.0.0.1:$COLLECTOR_PORT" BX_MONITOR_KEY="e2e-key" \
 	boxlang-miniserver --port "$WEB_PORT" --webroot "$WORK/web" --serverHome "$WORK/home" > "$WORK/server.log" 2>&1 &
@@ -65,8 +67,10 @@ done
 curl -s -o /dev/null -m 3 "http://127.0.0.1:$WEB_PORT/index.bxm?secret=q"
 curl -s -o /dev/null -m 3 "http://127.0.0.1:$WEB_PORT/boom.bxm"
 echo "calls.bxm answered: $(curl -s -m 10 "http://127.0.0.1:$WEB_PORT/calls.bxm" | tr -d '\n' | cut -c1-200)"
+curl -s -o /dev/null -m 3 "http://127.0.0.1:$WEB_PORT/logs.bxm"
+curl -s -o /dev/null -m 3 "http://127.0.0.1:$WEB_PORT/gone.bxm"
 echo "tasks.bxm answered: $(curl -s -m 10 "http://127.0.0.1:$WEB_PORT/tasks.bxm" | tr -d '\n' | cut -c1-200)"
-sleep 8
+sleep 13
 kill "$SERVER_PID"
 for _ in $(seq 1 20); do
 	kill -0 "$SERVER_PID" 2>/dev/null || break
@@ -86,7 +90,8 @@ for endpoint in register heartbeat deregister; do
 		status=1
 	fi
 done
-for sent in '"byHost"' '"127.0.0.1:1"' '"byTask"' '"E2EScheduler"' 'Demo.TaskFailure'; do
+for sent in '"byHost"' '"127.0.0.1:1"' '"byTask"' '"E2EScheduler"' 'Demo.TaskFailure' \
+	'"threads"' '"timedWaiting"' '"os"' '"openFiles"' '"fingerprint"' '"sections"' '"logs"' '"payments"' '"status4xx"' '"threadDump"' '"takenAt"'; do
 	if grep -q "$sent" "$WORK/collector.log"; then
 		echo "ok: $sent sent"
 	else
@@ -94,7 +99,7 @@ for sent in '"byHost"' '"127.0.0.1:1"' '"byTask"' '"E2EScheduler"' 'Demo.TaskFai
 		status=1
 	fi
 done
-if grep -q "hunter2\|abc123" "$WORK/collector.log"; then
+if grep -q "hunter2\|abc123\|4111111111111111" "$WORK/collector.log"; then
 	echo "LEAK: an unredacted secret reached the collector"
 	status=1
 else

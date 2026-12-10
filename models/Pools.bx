@@ -1,0 +1,59 @@
+/**
+ * The datasources that have run a query, so their connection pools can be
+ * read when a heartbeat is built. A datasource is held weakly: one the app
+ * has shut down is forgotten.
+ */
+class {
+
+	static {
+		MAX_POOLS = 20
+	}
+
+	function init() {
+		variables.known = createObject( "java", "java.util.concurrent.ConcurrentHashMap" ).init()
+		return this
+	}
+
+	/** Runs on the app's thread for every query: a lookup, and nothing more once the datasource is known. */
+	void function see( required string key, required string name, required any source ) {
+		try {
+			var slot = "d" & arguments.key
+			if ( variables.known.containsKey( slot ) || variables.known.size() >= static.MAX_POOLS ) {
+				return
+			}
+			variables.known.putIfAbsent( slot, { name: arguments.name, holder: createObject( "java", "java.lang.ref.WeakReference" ).init( arguments.source ) } )
+		} catch ( any e ) {
+		}
+	}
+
+	/** [ { datasource, active, idle, total, waiting, max } ] by datasource, for the pools that have started */
+	array function read() {
+		var lines = []
+		for ( var pair in variables.known.entrySet().toArray() ) {
+			try {
+				var entry = pair.getValue()
+				var source = entry.holder.get()
+				if ( isNull( source ) ) {
+					variables.known.remove( pair.getKey() )
+					continue
+				}
+				if ( !source.isPoolingStarted() ) {
+					continue
+				}
+				var stats = source.getPoolStats()
+				lines.append( {
+					"datasource" : entry.name,
+					"active"     : int( stats.activeConnections ?: 0 ),
+					"idle"       : int( stats.idleConnections ?: 0 ),
+					"total"      : int( stats.totalConnections ?: 0 ),
+					"waiting"    : int( stats.pendingThreads ?: 0 ),
+					"max"        : int( stats.maxConnections ?: 0 )
+				} )
+			} catch ( any e ) {
+			}
+		}
+		lines.sort( ( a, b ) => compare( a.datasource, b.datasource ) )
+		return lines
+	}
+
+}

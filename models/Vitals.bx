@@ -1,0 +1,219 @@
+/**
+ * What the JVM and the machine can say about themselves: thread states and
+ * deadlocks, the operating system's limits, a full thread dump, and a
+ * fingerprint of the configuration. Everything here is read on the reporting
+ * thread; nothing is kept from the app's threads.
+ */
+class {
+
+	static {
+		MAX_DUMP_THREADS  = 300
+		MAX_DUMP_CHARS    = 250000
+		DEADLOCK_FRAMES   = 15
+		MAX_DEPTH         = 12
+		SKIPPED_SECTIONS  = [ "originalConfig" ]
+		STATE_NAMES       = { "RUNNABLE": "runnable", "BLOCKED": "blocked", "WAITING": "waiting", "TIMED_WAITING": "timedWaiting" }
+	}
+
+	function init( struct settings = {}, string cgroupRoot = "/sys/fs/cgroup" ) {
+		variables.cgroupRoot = arguments.cgroupRoot
+		variables.maxFrames = max( 1, val( arguments.settings.maxStackFrames ?: 40 ) )
+		variables.beans = createObject( "java", "java.lang.management.ManagementFactory" )
+		variables.reportedDeadlocks = {}
+		return this
+	}
+
+	/** { runnable, blocked, waiting, timedWaiting, peak, daemon, deadlocked }: deadlocked only when there are any */
+	struct function threadStates() {
+		var bean = variables.beans.getThreadMXBean()
+		var out = { "runnable": 0, "blocked": 0, "waiting": 0, "timedWaiting": 0, "peak": bean.getPeakThreadCount(), "daemon": bean.getDaemonThreadCount() }
+		for ( var info in bean.getThreadInfo( bean.getAllThreadIds() ) ) {
+			if ( isNull( info ) ) {
+				continue
+			}
+			var state = static.STATE_NAMES[ info.getThreadState().name() ] ?: ""
+			if ( len( state ) ) {
+				out[ state ] = out[ state ] + 1
+			}
+		}
+		var stuck = bean.findDeadlockedThreads()
+		if ( !isNull( stuck ) && arrayLen( stuck ) ) {
+			out[ "deadlocked" ] = arrayLen( stuck )
+		}
+		return out
+	}
+
+	/** A deadlock that has not been returned before: [ { threads, message, stackTrace } ], or []. */
+	array function newDeadlocks() {
+		var bean = variables.beans.getThreadMXBean()
+		var stuck = bean.findDeadlockedThreads()
+		if ( isNull( stuck ) || !arrayLen( stuck ) ) {
+			variables.reportedDeadlocks = {}
+			return []
+		}
+		var ids = []
+		for ( var id in stuck ) {
+			ids.append( toString( id ) )
+		}
+		ids.sort( "text" )
+		var key = "k" & ids.toList( "-" )
+		if ( variables.reportedDeadlocks.keyExists( key ) ) {
+			return []
+		}
+		variables.reportedDeadlocks[ key ] = true
+		var names = []
+		var text = ""
+		for ( var info in bean.getThreadInfo( stuck, javacast( "int", static.DEADLOCK_FRAMES ) ) ) {
+			if ( isNull( info ) ) {
+				continue
+			}
+			names.append( toString( info.getThreadName() ) )
+			text &= describeThread( info, static.DEADLOCK_FRAMES ) & char( 10 )
+		}
+		return [ { threads: names, message: "#names.len()# threads are deadlocked: #names.toList( ', ' )#", stackTrace: trim( text ) } ]
+	}
+
+	/**
+	 * { cpuCount, loadAverage, systemCpuLoad, memoryTotalBytes, memoryFreeBytes, openFiles, maxFiles,
+	 *   container: { memoryLimitBytes, memoryUsedBytes } }: each only when the platform gives it
+	 */
+	struct function machine() {
+		var out = {}
+		try {
+			var bean = variables.beans.getOperatingSystemMXBean()
+			try { keep( out, "cpuCount", bean.getAvailableProcessors() ) } catch ( any e ) {}
+			try { keep( out, "loadAverage", round( bean.getSystemLoadAverage() * 100 ) / 100 ) } catch ( any e ) {}
+			try { keep( out, "systemCpuLoad", round( bean.getCpuLoad() * 10000 ) / 10000 ) } catch ( any e ) {}
+			try { keep( out, "memoryTotalBytes", bean.getTotalMemorySize() ) } catch ( any e ) {}
+			try { keep( out, "memoryFreeBytes", bean.getFreeMemorySize() ) } catch ( any e ) {}
+			try { keep( out, "openFiles", bean.getOpenFileDescriptorCount() ) } catch ( any e ) {}
+			try { keep( out, "maxFiles", bean.getMaxFileDescriptorCount() ) } catch ( any e ) {}
+		} catch ( any e ) {
+		}
+		try {
+			var container = {}
+			keep( container, "memoryLimitBytes", firstNumber( [ "/memory.max", "/memory/memory.limit_in_bytes" ] ) )
+			keep( container, "memoryUsedBytes", firstNumber( [ "/memory.current", "/memory/memory.usage_in_bytes" ] ) )
+			if ( !container.isEmpty() ) {
+				out[ "container" ] = container
+			}
+		} catch ( any e ) {
+		}
+		return out
+	}
+
+	/** { takenAt, threadCount, truncated, text }: every thread with its state, what it waits for and its stack */
+	struct function threadDump() {
+		var infos = variables.beans.getThreadMXBean().dumpAllThreads( true, true )
+		var text = createObject( "java", "java.lang.StringBuilder" ).init()
+		var shown = 0
+		var truncated = false
+		for ( var info in infos ) {
+			if ( isNull( info ) ) {
+				continue
+			}
+			if ( shown >= static.MAX_DUMP_THREADS || text.length() >= static.MAX_DUMP_CHARS ) {
+				truncated = true
+				break
+			}
+			text.append( describeThread( info, variables.maxFrames ) ).append( char( 10 ) ).append( char( 10 ) )
+			shown++
+		}
+		return {
+			"takenAt"     : createObject( "java", "java.time.Instant" ).now().truncatedTo( createObject( "java", "java.time.temporal.ChronoUnit" ).SECONDS ).toString(),
+			"threadCount" : arrayLen( infos ),
+			"truncated"   : truncated,
+			"text"        : trim( text.toString() )
+		}
+	}
+
+	/** { config, sections: { name: hash }, jvmArgs, timezone }: hashes only, never a value */
+	struct function fingerprint() {
+		var config = createObject( "java", "ortus.boxlang.runtime.BoxRuntime" ).getInstance().getConfiguration().asStruct()
+		var sections = {}
+		for ( var name in config.keyArray() ) {
+			if ( !static.SKIPPED_SECTIONS.findNoCase( name ) ) {
+				sections[ toString( name ) ] = digest( config[ name ] )
+			}
+		}
+		var jvmArgs = []
+		for ( var one in variables.beans.getRuntimeMXBean().getInputArguments().toArray() ) {
+			jvmArgs.append( toString( one ) )
+		}
+		return {
+			"config"   : digest( sections ),
+			"sections" : sections,
+			"jvmArgs"  : digest( jvmArgs ),
+			"timezone" : toString( createObject( "java", "java.util.TimeZone" ).getDefault().getID() )
+		}
+	}
+
+	/** 16 hex characters that are the same for the same content, whatever order a struct's keys come in. */
+	string function digest( any value ) {
+		return lCase( left( hash( canonical( arguments.value ?: javacast( "null", "" ), 0 ), "SHA-256" ), 16 ) )
+	}
+
+	private string function canonical( any value, required numeric depth ) {
+		if ( isNull( arguments.value ) ) {
+			return "null"
+		}
+		if ( arguments.depth > static.MAX_DEPTH ) {
+			return "deep"
+		}
+		if ( isSimpleValue( arguments.value ) ) {
+			return "s:" & toString( arguments.value )
+		}
+		if ( isArray( arguments.value ) ) {
+			var items = []
+			for ( var item in arguments.value ) {
+				items.append( canonical( item ?: javacast( "null", "" ), arguments.depth + 1 ) )
+			}
+			return "[" & items.toList( "," ) & "]"
+		}
+		if ( isStruct( arguments.value ) && !isObject( arguments.value ) ) {
+			var pairs = []
+			for ( var name in arguments.value.keyArray().sort( "text" ) ) {
+				pairs.append( name & "=" & canonical( arguments.value[ name ] ?: javacast( "null", "" ), arguments.depth + 1 ) )
+			}
+			return "{" & pairs.toList( "," ) & "}"
+		}
+		return "o:" & arguments.value.getClass().getName()
+	}
+
+	private string function describeThread( required any info, required numeric frameLimit ) {
+		var line = '"' & info.getThreadName() & '" ' & info.getThreadState().name()
+		var lockName = info.getLockName()
+		if ( !isNull( lockName ) ) {
+			line &= " waiting on " & lockName
+			var owner = info.getLockOwnerName()
+			if ( !isNull( owner ) ) {
+				line &= ' held by "' & owner & '"'
+			}
+		}
+		var frames = info.getStackTrace()
+		var limit = min( arrayLen( frames ), arguments.frameLimit )
+		for ( var i = 1; i <= limit; i++ ) {
+			line &= char( 10 ) & char( 9 ) & "at " & frames[ i ].toString()
+		}
+		return line
+	}
+
+	private void function keep( required struct out, required string key, any value ) {
+		if ( !isNull( arguments.value ) && isNumeric( arguments.value ) && arguments.value >= 0 ) {
+			arguments.out[ arguments.key ] = arguments.value
+		}
+	}
+
+	/** The number in the first of these files under the cgroup root that holds one; -1 when none does. */
+	private numeric function firstNumber( required array files ) {
+		for ( var file in arguments.files ) {
+			var path = variables.cgroupRoot & file
+			if ( fileExists( path ) ) {
+				var text = trim( fileRead( path ) )
+				return isNumeric( text ) ? javacast( "long", text ) : -1
+			}
+		}
+		return -1
+	}
+
+}

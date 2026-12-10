@@ -41,6 +41,12 @@ class {
 		variables.insight = arguments.insight
 		variables.sendsSql = lCase( toString( arguments.settings.errorDetail ?: "redacted" ) ) != "none"
 		variables.reportsErrors = arguments.settings.captureErrors ?: true
+		variables.sendsFingerprint = arguments.settings.configFingerprint ?: true
+		// a dump is stack traces, which errorDetail none says not to send
+		variables.allowsDump = ( arguments.settings.allowThreadDump ?: true ) && variables.sendsSql
+		variables.dumpWanted = createObject( "java", "java.util.concurrent.atomic.AtomicBoolean" ).init( false )
+		variables.vitals = new Vitals( arguments.settings )
+		variables.redactor = new Redactor( arguments.settings )
 		var Pattern = createObject( "java", "java.util.regex.Pattern" )
 		variables.sqlStrings = Pattern.compile( "'(?:[^']|'')*'" )
 		variables.sqlNumbers = Pattern.compile( "(?<![\w:@$?.])\d+(?:\.\d+)?(?!\w)" )
@@ -175,6 +181,12 @@ class {
 		if ( len( appVersion ) ) {
 			registration[ "appVersion" ] = left( appVersion, 100 )
 		}
+		if ( variables.sendsFingerprint ) {
+			try {
+				registration[ "fingerprint" ] = variables.vitals.fingerprint()
+			} catch ( any e ) {
+			}
+		}
 		return registration
 	}
 
@@ -204,8 +216,39 @@ class {
 				payload.inFlight[ "oldestRoute" ] = flights.oldestRoute
 			}
 		}
-		if ( arguments.extras.keyExists( "rawQueries" ) ) {
-			payload[ "queries" ] = queriesOf( arguments.extras.rawQueries, arguments.extras.slowQueries ?: [] )
+		if ( arguments.extras.keyExists( "rawQueries" ) || ( arguments.extras.rollbacks ?: 0 ) > 0 ) {
+			payload[ "queries" ] = queriesOf(
+				arguments.extras.rawQueries ?: javacast( "null", "" ),
+				arguments.extras.slowQueries ?: [],
+				arguments.extras.failedQueries ?: [],
+				arguments.extras.rollbacks ?: 0
+			)
+		}
+		try {
+			var machine = variables.vitals.machine()
+			if ( !machine.isEmpty() ) {
+				payload[ "os" ] = machine
+			}
+		} catch ( any e ) {
+		}
+		if ( variables.insight.keyExists( "pools" ) ) {
+			var pools = variables.insight.pools.read()
+			if ( pools.len() ) {
+				payload[ "connectionPools" ] = pools
+			}
+		}
+		if ( arguments.extras.keyExists( "rawLogs" ) ) {
+			var logged = variables.insight.logMetrics.summarizeTimings( arguments.extras.rawLogs )
+			payload[ "logs" ] = {
+				"warnCount"  : logged.count - logged.errorCount,
+				"errorCount" : logged.errorCount,
+				"byLog"      : logged.byName.map( ( entry ) => {
+					return { "name": entry.name, "warnCount": entry.count - entry.errorCount, "errorCount": entry.errorCount }
+				} )
+			}
+		}
+		if ( arguments.extras.keyExists( "threadDump" ) ) {
+			payload[ "threadDump" ] = arguments.extras.threadDump
 		}
 		if ( arguments.extras.keyExists( "rawHttp" ) ) {
 			payload[ "http" ] = httpOf( arguments.extras.rawHttp, arguments.extras.slowHttp ?: [] )
@@ -216,14 +259,33 @@ class {
 		return payload
 	}
 
-	private struct function queriesOf( required any rawQueries, required array slowQueries ) {
-		var timings = variables.insight.queryMetrics.summarizeTimings( arguments.rawQueries )
+	private struct function queriesOf( any rawQueries, required array slowQueries, array failedQueries = [], numeric rollbacks = 0 ) {
+		var timings = isNull( arguments.rawQueries )
+			? { count: 0, errorCount: 0, totalMs: 0, p95Ms: 0, byName: [] }
+			: variables.insight.queryMetrics.summarizeTimings( arguments.rawQueries )
 		var out = {
 			"count"        : timings.count,
+			"errorCount"   : timings.errorCount,
 			"totalMs"      : timings.totalMs,
 			"p95Ms"        : timings.p95Ms,
 			"byDatasource" : timings.byName.map( ( entry ) => {
-				return { "name": entry.name, "count": entry.count, "totalMs": entry.totalMs, "p95Ms": entry.p95Ms }
+				return { "name": entry.name, "count": entry.count, "errorCount": entry.errorCount, "totalMs": entry.totalMs, "p95Ms": entry.p95Ms }
+			} )
+		}
+		if ( arguments.rollbacks > 0 ) {
+			out[ "rollbacks" ] = int( arguments.rollbacks )
+		}
+		if ( arguments.failedQueries.len() ) {
+			out[ "failed" ] = arguments.failedQueries.map( ( entry ) => {
+				var line = { "datasource": entry.datasource, "durationMs": entry.durationMs, "occurredAt": entry.occurredAt }
+				if ( variables.sendsSql ) {
+					line[ "sql" ] = withoutLiterals( entry.sql )
+					line[ "message" ] = variables.redactor.redactString( withoutLiterals( entry.message ) )
+				}
+				if ( entry.keyExists( "route" ) ) {
+					line[ "route" ] = entry.route
+				}
+				return line
 			} )
 		}
 		if ( arguments.slowQueries.len() ) {
@@ -298,6 +360,33 @@ class {
 		if ( !isNull( rawQueries ) ) {
 			extras.rawQueries = rawQueries
 		}
+		if ( variables.insight.keyExists( "failedQueries" ) ) {
+			extras.failedQueries = variables.insight.failedQueries.take()
+			extras.rollbacks = variables.insight.rollbacks.getAndSet( javacast( "long", 0 ) )
+		}
+		if ( variables.insight.keyExists( "logMetrics" ) ) {
+			var rawLogs = variables.insight.logMetrics.take()
+			if ( !isNull( rawLogs ) ) {
+				extras.rawLogs = rawLogs
+			}
+		}
+		if ( variables.reportsErrors ) {
+			try {
+				for ( var deadlock in variables.vitals.newDeadlocks() ) {
+					variables.errors.capture(
+						{ type: "bx-monitor.Deadlock", message: deadlock.message, stackTrace: deadlock.stackTrace },
+						{ threads: deadlock.threads }
+					)
+				}
+			} catch ( any e ) {
+			}
+		}
+		if ( variables.dumpWanted.getAndSet( false ) ) {
+			try {
+				extras.threadDump = variables.vitals.threadDump()
+			} catch ( any e ) {
+			}
+		}
 		if ( variables.insight.keyExists( "httpMetrics" ) ) {
 			extras.slowHttp = variables.insight.slowHttp.take()
 			var rawHttp = variables.insight.httpMetrics.take()
@@ -323,6 +412,15 @@ class {
 		}
 		if ( arguments.extras.keyExists( "rawQueries" ) ) {
 			variables.insight.queryMetrics.merge( arguments.extras.rawQueries )
+		}
+		if ( arguments.extras.keyExists( "failedQueries" ) ) {
+			variables.insight.failedQueries.restore( arguments.extras.failedQueries )
+		}
+		if ( ( arguments.extras.rollbacks ?: 0 ) > 0 ) {
+			variables.insight.rollbacks.addAndGet( javacast( "long", arguments.extras.rollbacks ) )
+		}
+		if ( arguments.extras.keyExists( "rawLogs" ) ) {
+			variables.insight.logMetrics.merge( arguments.extras.rawLogs )
 		}
 		if ( arguments.extras.keyExists( "slowHttp" ) ) {
 			variables.insight.slowHttp.restore( arguments.extras.slowHttp )
@@ -402,6 +500,7 @@ class {
 		}
 		var errorsGivenUp = false
 		if ( response.status == 413 ) {
+			payload.delete( "threadDump" )
 			payload.errors = drained.errors.map( ( entry ) => {
 				return { "occurredAt": entry.occurredAt, "fingerprint": entry.fingerprint, "type": entry.type, "message": "", "detail": "", "stackTrace": "", "context": {} }
 			} )
@@ -431,6 +530,7 @@ class {
 		}
 		if ( isAccepted( response ) ) {
 			variables.gcSent = variables.gcSeen
+			adoptRequests( response.body )
 		}
 		return settle( response )
 	}
@@ -476,6 +576,20 @@ class {
 
 	private boolean function isAccepted( required struct response ) {
 		return arguments.response.status >= 200 && arguments.response.status < 300
+	}
+
+	/** A heartbeat's answer may ask for something with the next one: { "requests": [ "threadDump" ] }. */
+	private void function adoptRequests( required string body ) {
+		try {
+			if ( !variables.allowsDump || !len( arguments.body ) || !isJSON( arguments.body ) ) {
+				return
+			}
+			var parsed = jsonDeserialize( arguments.body )
+			if ( isStruct( parsed ) && isArray( parsed.requests ?: "" ) && parsed.requests.find( "threadDump" ) ) {
+				variables.dumpWanted.set( true )
+			}
+		} catch ( any e ) {
+		}
 	}
 
 	private void function adoptInterval( required string body ) {
@@ -543,6 +657,10 @@ class {
 			"heapMaxBytes"     : memory.getHeapMemoryUsage().getMax(),
 			"nonHeapUsedBytes" : memory.getNonHeapMemoryUsage().getUsed(),
 			"threadCount"      : ManagementFactory.getThreadMXBean().getThreadCount()
+		}
+		try {
+			out[ "threads" ] = variables.vitals.threadStates()
+		} catch ( any e ) {
 		}
 		variables.gcSeen = gcTotals()
 		out[ "gcCount" ] = max( variables.gcSeen.count - variables.gcSent.count, 0 )

@@ -19,6 +19,7 @@ class {
 		variables.captureHttp = arguments.settings.captureHttp ?: true
 		variables.slowHttpMs = max( 0, val( arguments.settings.slowHttpMs ?: 1000 ) )
 		variables.captureTasks = arguments.settings.captureTasks ?: true
+		variables.captureLogs = arguments.settings.captureLogs ?: true
 		variables.reason = ""
 		if ( !( arguments.settings.enabled ?: true ) ) {
 			variables.reason = "enabled is false"
@@ -51,6 +52,10 @@ class {
 			variables.taskRuns = new TaskBuffer()
 			variables.taskStarts = createObject( "java", "java.util.concurrent.ConcurrentHashMap" ).init()
 			variables.taskFailures = createObject( "java", "java.util.concurrent.ConcurrentHashMap" ).init()
+			variables.failedQueries = new Slowest()
+			variables.rollbacks = createObject( "java", "java.util.concurrent.atomic.AtomicLong" ).init( 0 )
+			variables.pools = new Pools()
+			variables.logMetrics = new MetricsBuffer( { maxRoutesPerHeartbeat: 20 } )
 			variables.sender = new Reporter(
 				settings     = arguments.settings,
 				identity     = new AgentIdentity( arguments.settings, arguments.log ?: javacast( "null", "" ) ),
@@ -67,7 +72,11 @@ class {
 					slowQueries  : variables.slowQueries,
 					httpMetrics  : variables.httpMetrics,
 					slowHttp     : variables.slowHttp,
-					taskRuns     : variables.taskRuns
+					taskRuns     : variables.taskRuns,
+					failedQueries: variables.failedQueries,
+					rollbacks    : variables.rollbacks,
+					pools        : variables.pools,
+					logMetrics   : variables.logMetrics
 				}
 			)
 		}
@@ -304,6 +313,54 @@ class {
 		}
 	}
 
+	/** sql: as it was written. message: what the database said, which can quote a value; the reporter removes literals from both. */
+	void function recordQueryError( string datasource = "", numeric durationMs = 0, string sql = "", string message = "" ) {
+		if ( !variables.active || !variables.captureQueries ) {
+			return
+		}
+		try {
+			var took = max( arguments.durationMs, 0 )
+			variables.queryMetrics.record( arguments.datasource, took, true )
+			variables.inFlight.addQuery( took )
+			var failure = { "sql": left( arguments.sql, 4000 ), "message": left( arguments.message, 2000 ), "datasource": arguments.datasource, "occurredAt": moment() }
+			var route = variables.inFlight.currentRoute()
+			if ( len( route ) ) {
+				failure[ "route" ] = route
+			}
+			variables.failedQueries.offer( took, failure )
+		} catch ( any e ) {
+		}
+	}
+
+	void function recordRollback() {
+		if ( !variables.active || !variables.captureQueries ) {
+			return
+		}
+		try {
+			variables.rollbacks.incrementAndGet()
+		} catch ( any e ) {
+		}
+	}
+
+	/** key: what tells this datasource from another of the same name. */
+	void function sawDatasource( string key = "", string name = "", any source ) {
+		if ( !variables.active || !variables.captureQueries || isNull( arguments.source ) ) {
+			return
+		}
+		variables.pools.see( arguments.key, arguments.name, arguments.source )
+	}
+
+	/** A warning or an error the app logged; the line itself is not taken. */
+	void function recordLog( string logName = "", boolean isError = false ) {
+		if ( !variables.active || !variables.captureLogs ) {
+			return
+		}
+		try {
+			variables.logMetrics.record( len( trim( arguments.logName ) ) ? trim( arguments.logName ) : "<default>", 0, arguments.isError )
+		} catch ( any e ) {
+		}
+	}
+
 	/** address: the URL that was called. Only its host and path are kept. */
 	void function recordHttp( string address = "", string method = "", numeric status = 0, numeric durationMs = 0, boolean failed = false ) {
 		if ( !variables.active || !variables.captureHttp ) {
@@ -374,7 +431,7 @@ class {
 		var ran = variables.inFlight.finish()
 		var dbCount = isNull( ran ) ? 0 : ran.dbCount
 		var dbMs = isNull( ran ) ? 0 : ran.dbMs
-		variables.metrics.record( arguments.route, arguments.durationMs, arguments.isError, dbCount, dbMs )
+		variables.metrics.record( arguments.route, arguments.durationMs, arguments.isError, dbCount, dbMs, arguments.status )
 		if ( variables.slowRequestMs > 0 && arguments.durationMs >= variables.slowRequestMs && !variables.metrics.isIgnored( arguments.route ) ) {
 			var slow = { "route": arguments.route, "occurredAt": moment() }
 			if ( arguments.status > 0 ) {

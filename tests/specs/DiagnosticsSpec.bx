@@ -1,0 +1,465 @@
+/**
+ * What a heartbeat says about the state a server is in: its threads, the
+ * machine under it, its connection pools, the queries that failed, how its
+ * requests were answered and how much it logged; the configuration
+ * fingerprint sent with registration; and the thread dump a collector can
+ * ask for. Driven through the agent and the listeners, against a stub
+ * collector.
+ */
+class extends="testbox.system.BaseSpec" {
+
+	function boot( struct overrides = {} ) {
+		var settings = duplicate( getModuleInfo( "bxMonitor" ).settings )
+		settings.collectorUrl = variables.stub.baseUrl()
+		settings.apiKey = "sekrit-key-123"
+		settings.serverName = "spec-server"
+		settings.timeoutMs = 1000
+		settings.agentIdFile = variables.folder & "/agent-id"
+		settings.append( arguments.overrides, true )
+		variables.agent = new bxModules.bxMonitor.models.Agent( settings, new tests.helpers.FakeLog() )
+		server.bxMonitorAgent = variables.agent
+		variables.requests = new bxModules.bxMonitor.interceptors.RequestListener()
+		variables.queries = new bxModules.bxMonitor.interceptors.QueryListener()
+		variables.logs = new bxModules.bxMonitor.interceptors.LogListener()
+	}
+
+	function answered( required numeric status ) {
+		variables.requests.onExpressRequestStart( { req: { method: "GET", routePattern: "/feeds/:id" }, method: "GET", path: "/feeds/42" } )
+		variables.requests.onExpressRequestEnd( { method: "GET", path: "/feeds/42", route: "GET /feeds/:id", status: arguments.status, durationMs: 40 } )
+	}
+
+	function ran( string sql = "SELECT 1", string datasource = "main", boolean inline = false, boolean pooling = true ) {
+		// held here because the agent holds a datasource weakly
+		variables.held = variables.held ?: []
+		variables.held.append( new tests.helpers.FakePendingQuery( arguments.sql, arguments.datasource, arguments.inline, arguments.pooling ) )
+		variables.queries.postQueryExecute( { executionTime: 5, sql: "x", pendingQuery: variables.held.last() } )
+	}
+
+	function failedQuery( required string sql, string message = "Duplicate entry 'bob@example.com' for key 7", string datasource = "main" ) {
+		variables.queries.onQueryExecuteError( {
+			executionTime: 12,
+			exception: { type: "database", message: arguments.message },
+			pendingQuery: new tests.helpers.FakePendingQuery( arguments.sql, arguments.datasource )
+		} )
+	}
+
+	function logged( required string type, any log, string text = "card 4111111111111111 declined" ) {
+		var data = { text: arguments.text, type: arguments.type, application: true }
+		if ( !isNull( arguments.log ) ) {
+			data.log = arguments.log
+		}
+		variables.logs.logMessage( data )
+	}
+
+	function heartbeat() {
+		variables.agent.reporter().cycle()
+		variables.agent.reporter().cycle()
+		return variables.stub.received( "/api/v1/heartbeat" ).last().body
+	}
+
+	function next() {
+		variables.agent.reporter().cycle()
+		return variables.stub.received( "/api/v1/heartbeat" ).last().body
+	}
+
+	function sentText() {
+		return variables.stub.received( "/api/v1/heartbeat" ).last().raw
+	}
+
+	function registration() {
+		variables.agent.reporter().cycle()
+		return variables.stub.received( "/api/v1/register" ).last()
+	}
+
+	function run() {
+
+		describe( "What a heartbeat says about the state a server is in", () => {
+
+			beforeEach( () => {
+				variables.stub = new tests.helpers.StubCollector()
+				variables.folder = getTempDirectory() & "bx-monitor-spec-" & createUUID()
+				directoryCreate( variables.folder )
+				variables.hadAgent = server.keyExists( "bxMonitorAgent" )
+				if ( variables.hadAgent ) {
+					variables.previousAgent = server.bxMonitorAgent
+				}
+			} )
+
+			afterEach( () => {
+				if ( variables.hadAgent ) {
+					server.bxMonitorAgent = variables.previousAgent
+				} else {
+					server.delete( "bxMonitorAgent" )
+				}
+				if ( !isNull( variables.agent ) ) {
+					variables.agent.shutdown()
+				}
+				variables.stub.stop()
+				directoryDelete( variables.folder, true )
+			} )
+
+			describe( "threads", () => {
+
+				it( "are counted by state, with the peak and the daemon count", () => {
+					boot()
+					var threads = heartbeat().jvm.threads
+					expect( threads.runnable ).toBeGTE( 1 )
+					expect( threads.blocked ).toBeGTE( 0 )
+					expect( threads.waiting ).toBeGTE( 0 )
+					expect( threads.timedWaiting ).toBeGTE( 0 )
+					expect( threads.peak ).toBeGTE( threads.runnable )
+					expect( threads.daemon ).toBeGTE( 0 )
+					expect( threads.keyExists( "deadlocked" ) ).toBeFalse()
+				} )
+
+				it( "reports a deadlock once, as an error naming the threads in it", () => {
+					boot()
+					thread name="bxm-spec-dl-a" {
+						try {
+							lock name="bxm-spec-one" type="exclusive" timeout="4" { sleep( 300 ); lock name="bxm-spec-two" type="exclusive" timeout="4" { sleep( 1 ) } }
+						} catch ( any e ) {
+						}
+					}
+					thread name="bxm-spec-dl-b" {
+						try {
+							lock name="bxm-spec-two" type="exclusive" timeout="4" { sleep( 300 ); lock name="bxm-spec-one" type="exclusive" timeout="4" { sleep( 1 ) } }
+						} catch ( any e ) {
+						}
+					}
+					sleep( 1000 )
+					var beat = heartbeat()
+					expect( beat.jvm.threads.deadlocked ).toBe( 2 )
+					var found = beat.errors.filter( ( entry ) => entry.type == "bx-monitor.Deadlock" )
+					expect( found.len() ).toBe( 1 )
+					expect( found[ 1 ].context.threads.len() ).toBe( 2 )
+					expect( found[ 1 ].message ).toInclude( "bxm-spec-dl-a" )
+					expect( found[ 1 ].stackTrace ).toInclude( "bxm-spec-dl-b" )
+					expect( next().errors.filter( ( entry ) => entry.type == "bx-monitor.Deadlock" ).len() ).toBe( 0 )
+					thread action="join" name="bxm-spec-dl-a,bxm-spec-dl-b" timeout="8000";
+				} )
+
+			} )
+
+			describe( "the machine", () => {
+
+				it( "is described by its load, processors, memory and open files", () => {
+					boot()
+					var machine = heartbeat().os
+					expect( machine.cpuCount ).toBeGTE( 1 )
+					expect( machine.memoryTotalBytes ).toBeGT( 0 )
+					expect( machine.openFiles ).toBeGT( 0 )
+					expect( machine.maxFiles ).toBeGTE( machine.openFiles )
+					expect( machine.keyExists( "container" ) ).toBeFalse()
+				} )
+
+				it( "reads a container's memory limit and use from cgroup v2", () => {
+					fileWrite( variables.folder & "/memory.max", "536870912#char( 10 )#" )
+					fileWrite( variables.folder & "/memory.current", "123456789#char( 10 )#" )
+					var machine = new bxModules.bxMonitor.models.Vitals( {}, variables.folder ).machine()
+					expect( machine.container ).toBe( { "memoryLimitBytes": 536870912, "memoryUsedBytes": 123456789 } )
+				} )
+
+				it( "reads a container's memory from cgroup v1", () => {
+					directoryCreate( variables.folder & "/memory" )
+					fileWrite( variables.folder & "/memory/memory.limit_in_bytes", "268435456" )
+					fileWrite( variables.folder & "/memory/memory.usage_in_bytes", "1000" )
+					var machine = new bxModules.bxMonitor.models.Vitals( {}, variables.folder ).machine()
+					expect( machine.container ).toBe( { "memoryLimitBytes": 268435456, "memoryUsedBytes": 1000 } )
+				} )
+
+				it( "sends no limit for a container that has none", () => {
+					fileWrite( variables.folder & "/memory.max", "max" )
+					fileWrite( variables.folder & "/memory.current", "5000" )
+					var machine = new bxModules.bxMonitor.models.Vitals( {}, variables.folder ).machine()
+					expect( machine.container ).toBe( { "memoryUsedBytes": 5000 } )
+				} )
+
+			} )
+
+			describe( "connection pools", () => {
+
+				it( "are left out until a datasource has run a query", () => {
+					boot()
+					expect( heartbeat().keyExists( "connectionPools" ) ).toBeFalse()
+				} )
+
+				it( "are read for every datasource that has run a query, as they are when the heartbeat is built", () => {
+					boot()
+					ran( "SELECT 1", "main" )
+					ran( "SELECT 1", "main" )
+					ran( "SELECT 1", "reports" )
+					var pools = heartbeat().connectionPools
+					expect( pools.len() ).toBe( 2 )
+					expect( pools[ 1 ] ).toBe( { "datasource": "main", "active": 1, "idle": 2, "total": 3, "waiting": 0, "max": 10 } )
+					expect( pools[ 2 ].datasource ).toBe( "reports" )
+					expect( next().connectionPools.len() ).toBe( 2 )
+				} )
+
+				it( "names an inline datasource <inline> and leaves out one that is not pooling", () => {
+					boot()
+					ran( "SELECT 1", "onthefly_1", true )
+					ran( "SELECT 1", "idle", false, false )
+					var pools = heartbeat().connectionPools
+					expect( pools.len() ).toBe( 1 )
+					expect( pools[ 1 ].datasource ).toBe( "<inline>" )
+				} )
+
+				it( "are not read when captureQueries is false", () => {
+					boot( { captureQueries: false } )
+					ran()
+					expect( heartbeat().keyExists( "connectionPools" ) ).toBeFalse()
+				} )
+
+			} )
+
+			describe( "failed queries", () => {
+
+				it( "are counted as queries and as errors, and listed with the SQL and the message, literals removed", () => {
+					boot()
+					ran( "SELECT 1", "main" )
+					failedQuery( "INSERT INTO users VALUES ( 'bob@example.com', 42 )" )
+					var queries = heartbeat().queries
+					expect( queries.count ).toBe( 2 )
+					expect( queries.errorCount ).toBe( 1 )
+					expect( queries.byDatasource[ 1 ].errorCount ).toBe( 1 )
+					expect( queries.failed.len() ).toBe( 1 )
+					expect( queries.failed[ 1 ].sql ).toBe( "INSERT INTO users VALUES ( ?, ? )" )
+					expect( queries.failed[ 1 ].message ).toBe( "Duplicate entry ? for key ?" )
+					expect( queries.failed[ 1 ].datasource ).toBe( "main" )
+					expect( queries.failed[ 1 ].durationMs ).toBe( 12 )
+					expect( queries.failed[ 1 ].keyExists( "occurredAt" ) ).toBeTrue()
+					expect( sentText() ).notToInclude( "bob@example.com" )
+				} )
+
+				it( "says 0 errors when every query worked", () => {
+					boot()
+					ran()
+					var queries = heartbeat().queries
+					expect( queries.errorCount ).toBe( 0 )
+					expect( queries.keyExists( "failed" ) ).toBeFalse()
+					expect( queries.keyExists( "rollbacks" ) ).toBeFalse()
+				} )
+
+				it( "sends neither SQL nor message when errorDetail is none", () => {
+					boot( { errorDetail: "none" } )
+					failedQuery( "INSERT INTO users VALUES ( 'bob@example.com', 42 )" )
+					var failed = heartbeat().queries.failed[ 1 ]
+					expect( failed.keyExists( "sql" ) ).toBeFalse()
+					expect( failed.keyExists( "message" ) ).toBeFalse()
+					expect( failed.datasource ).toBe( "main" )
+				} )
+
+				it( "redacts what the redaction settings name from the message", () => {
+					boot()
+					failedQuery( "SELECT 1", "login failed, password=hunter2" )
+					expect( heartbeat().queries.failed[ 1 ].message ).notToInclude( "hunter2" )
+				} )
+
+				it( "counts transactions rolled back, also when no query was seen", () => {
+					boot()
+					variables.queries.onTransactionRollback( { transaction: {} } )
+					variables.queries.onTransactionRollback( javacast( "null", "" ) )
+					var queries = heartbeat().queries
+					expect( queries.rollbacks ).toBe( 2 )
+					expect( queries.count ).toBe( 0 )
+				} )
+
+				it( "never throws on an event it cannot read", () => {
+					boot()
+					variables.queries.onQueryExecuteError( javacast( "null", "" ) )
+					variables.queries.onQueryExecuteError( {} )
+					variables.queries.onQueryExecuteError( { executionTime: "soon", pendingQuery: "nope" } )
+					expect( heartbeat().keyExists( "queries" ) ).toBeFalse()
+				} )
+
+				it( "are sent with the next heartbeat when one could not be delivered", () => {
+					boot()
+					variables.agent.reporter().cycle()
+					variables.stub.respond( "/api/v1/heartbeat", [ { status: 500 }, { status: 204 } ] )
+					failedQuery( "SELECT nope FROM things" )
+					variables.queries.onTransactionRollback( {} )
+					variables.agent.reporter().cycle()
+					var queries = next().queries
+					expect( queries.errorCount ).toBe( 1 )
+					expect( queries.failed.len() ).toBe( 1 )
+					expect( queries.rollbacks ).toBe( 1 )
+				} )
+
+			} )
+
+			describe( "how requests were answered", () => {
+
+				it( "counts 4xx and 5xx answers, in all and per route", () => {
+					boot()
+					answered( 200 )
+					answered( 404 )
+					answered( 404 )
+					answered( 503 )
+					var requests = heartbeat().requests
+					expect( requests.status4xx ).toBe( 2 )
+					expect( requests.status5xx ).toBe( 1 )
+					expect( requests.byRoute[ 1 ].status4xx ).toBe( 2 )
+					expect( requests.byRoute[ 1 ].status5xx ).toBe( 1 )
+				} )
+
+				it( "leaves the counts out when there were none", () => {
+					boot()
+					answered( 200 )
+					answered( 302 )
+					var requests = heartbeat().requests
+					expect( requests.keyExists( "status4xx" ) ).toBeFalse()
+					expect( requests.keyExists( "status5xx" ) ).toBeFalse()
+					expect( requests.byRoute[ 1 ].keyExists( "status4xx" ) ).toBeFalse()
+				} )
+
+			} )
+
+			describe( "log volume", () => {
+
+				it( "is left out when nothing was logged at warning or above", () => {
+					boot()
+					logged( "information", "payments" )
+					expect( heartbeat().keyExists( "logs" ) ).toBeFalse()
+				} )
+
+				it( "counts warnings and errors per log, and sends no line", () => {
+					boot()
+					logged( "warning", "payments" )
+					logged( "ERROR", "payments" )
+					logged( "fatal", "payments" )
+					logged( "error" )
+					logged( "information", "payments" )
+					var logs = heartbeat().logs
+					expect( logs.warnCount ).toBe( 1 )
+					expect( logs.errorCount ).toBe( 3 )
+					expect( logs.byLog[ 1 ] ).toBe( { "name": "payments", "warnCount": 1, "errorCount": 2 } )
+					expect( logs.byLog[ 2 ] ).toBe( { "name": "<default>", "warnCount": 0, "errorCount": 1 } )
+					expect( sentText() ).notToInclude( "4111111111111111" )
+				} )
+
+				it( "sees nothing when captureLogs is false", () => {
+					boot( { captureLogs: false } )
+					logged( "error", "payments" )
+					expect( heartbeat().keyExists( "logs" ) ).toBeFalse()
+				} )
+
+				it( "never throws on an event it cannot read", () => {
+					boot()
+					variables.logs.logMessage( javacast( "null", "" ) )
+					variables.logs.logMessage( {} )
+					variables.logs.logMessage( { type: [], log: {} } )
+					expect( heartbeat().keyExists( "logs" ) ).toBeFalse()
+				} )
+
+			} )
+
+			describe( "the configuration fingerprint", () => {
+
+				it( "goes with registration as hashes of the config, its sections and the JVM arguments, and the timezone", () => {
+					boot()
+					var sent = registration()
+					var print = sent.body.fingerprint
+					expect( print.config ).toMatch( "^[0-9a-f]{16}$" )
+					expect( print.jvmArgs ).toMatch( "^[0-9a-f]{16}$" )
+					expect( len( print.timezone ) ).toBeGT( 0 )
+					expect( print.sections.keyExists( "datasources" ) ).toBeTrue()
+					expect( print.sections.keyExists( "originalConfig" ) ).toBeFalse()
+					expect( print.sections.datasources ).toMatch( "^[0-9a-f]{16}$" )
+					expect( sent.raw ).notToInclude( "sekrit-key-123" )
+				} )
+
+				it( "is the same every time for the same configuration", () => {
+					boot()
+					var first = variables.agent.reporter().buildRegister().fingerprint
+					var second = variables.agent.reporter().buildRegister().fingerprint
+					expect( second ).toBe( first )
+				} )
+
+				it( "does not depend on the order a struct's keys come in", () => {
+					var vitals = new bxModules.bxMonitor.models.Vitals( {} )
+					var one = [:]
+					one[ "b" ] = 1
+					one[ "a" ] = [ 2, { "d": 1, "c": "x" } ]
+					var other = [:]
+					other[ "a" ] = [ 2, { "c": "x", "d": 1 } ]
+					other[ "b" ] = 1
+					expect( vitals.digest( other ) ).toBe( vitals.digest( one ) )
+					other.b = 2
+					expect( vitals.digest( other ) ).notToBe( vitals.digest( one ) )
+				} )
+
+				it( "is not sent when configFingerprint is false", () => {
+					boot( { configFingerprint: false } )
+					expect( registration().body.keyExists( "fingerprint" ) ).toBeFalse()
+				} )
+
+			} )
+
+			describe( "a thread dump", () => {
+
+				function asked() {
+					variables.agent.reporter().cycle()
+					variables.stub.respond( "/api/v1/heartbeat", [ { status: 200, body: '{"requests":["threadDump"]}' }, { status: 204 } ] )
+					variables.agent.reporter().cycle()
+				}
+
+				it( "is not sent unless the collector asks", () => {
+					boot()
+					expect( heartbeat().keyExists( "threadDump" ) ).toBeFalse()
+					expect( next().keyExists( "threadDump" ) ).toBeFalse()
+				} )
+
+				it( "is sent once, with the heartbeat after the one whose answer asked for it", () => {
+					boot()
+					asked()
+					expect( variables.stub.received( "/api/v1/heartbeat" ).last().body.keyExists( "threadDump" ) ).toBeFalse()
+					var dump = next().threadDump
+					expect( dump.threadCount ).toBeGT( 1 )
+					expect( dump.text ).toInclude( createObject( "java", "java.lang.Thread" ).currentThread().getName() )
+					expect( dump.text ).toInclude( char( 9 ) & "at " )
+					expect( dump.takenAt ).toMatch( "^\d{4}-\d\d-\d\dT" )
+					expect( dump.truncated ).toBeFalse()
+					expect( next().keyExists( "threadDump" ) ).toBeFalse()
+				} )
+
+				it( "is refused when allowThreadDump is false", () => {
+					boot( { allowThreadDump: false } )
+					asked()
+					expect( next().keyExists( "threadDump" ) ).toBeFalse()
+				} )
+
+				it( "is refused when errorDetail is none", () => {
+					boot( { errorDetail: "none" } )
+					asked()
+					expect( next().keyExists( "threadDump" ) ).toBeFalse()
+				} )
+
+				it( "ignores an answer it cannot read and a request it does not know", () => {
+					boot()
+					variables.agent.reporter().cycle()
+					variables.stub.respond( "/api/v1/heartbeat", [ { status: 200, body: "not json" }, { status: 200, body: '{"requests":["reboot"]}' }, { status: 200, body: '{"requests":"threadDump"}' }, { status: 204 } ] )
+					variables.agent.reporter().cycle()
+					expect( next().keyExists( "threadDump" ) ).toBeFalse()
+					expect( next().keyExists( "threadDump" ) ).toBeFalse()
+					expect( next().keyExists( "threadDump" ) ).toBeFalse()
+				} )
+
+				it( "is dropped when the collector says the heartbeat carrying it is too large", () => {
+					boot()
+					asked()
+					variables.stub.respond( "/api/v1/heartbeat", [ { status: 413 }, { status: 204 } ] )
+					var before = variables.stub.received( "/api/v1/heartbeat" ).len()
+					var last = next()
+					var sent = variables.stub.received( "/api/v1/heartbeat" )
+					expect( sent.len() ).toBe( before + 2 )
+					expect( sent[ before + 1 ].body.keyExists( "threadDump" ) ).toBeTrue()
+					expect( last.keyExists( "threadDump" ) ).toBeFalse()
+				} )
+
+			} )
+
+		} )
+
+	}
+
+}

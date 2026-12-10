@@ -56,6 +56,12 @@ class {
 			slowHttpMs            : 1000,
 			// false: scheduled task runs are not counted or timed, and a task that throws is not reported
 			captureTasks          : true,
+			// false: the warnings and errors the app logs are not counted
+			captureLogs           : true,
+			// false: no hashes of the configuration go with registration
+			configFingerprint     : true,
+			// false: the collector cannot ask for a thread dump
+			allowThreadDump       : true,
 			// "": <BoxLang home>/bx-monitor/agent-id; under CommandBox, the server's folder
 			agentIdFile           : ""
 		};
@@ -70,7 +76,8 @@ class {
 			{ class: "interceptors.ErrorListener", properties: {} },
 			{ class: "interceptors.QueryListener", properties: {} },
 			{ class: "interceptors.HttpListener", properties: {} },
-			{ class: "interceptors.TaskListener", properties: {} }
+			{ class: "interceptors.TaskListener", properties: {} },
+			{ class: "interceptors.LogListener", properties: {} }
 		];
 	}
 
