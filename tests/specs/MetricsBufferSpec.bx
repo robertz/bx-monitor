@@ -36,13 +36,14 @@ class extends="testbox.system.BaseSpec" {
 			it( "summarizes timings by name with their total", () => {
 				var buffer = make()
 				buffer.record( "main", 12 )
-				buffer.record( "main", 30 )
+				buffer.record( "main", 30, true )
 				buffer.record( "reports", 4 )
 				var timings = buffer.summarizeTimings( buffer.take() )
 				expect( timings.count ).toBe( 3 )
+				expect( timings.errorCount ).toBe( 1 )
 				expect( timings.totalMs ).toBe( 46 )
 				expect( timings.p95Ms ).toBe( 30 )
-				expect( timings.byName[ 1 ] ).toBe( { name: "main", count: 2, totalMs: 42, p95Ms: 30 } )
+				expect( timings.byName[ 1 ] ).toBe( { name: "main", count: 2, errorCount: 1, totalMs: 42, p95Ms: 30 } )
 			} )
 
 			it( "counts requests and errors", () => {

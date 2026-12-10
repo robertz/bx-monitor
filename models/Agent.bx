@@ -16,6 +16,9 @@ class {
 		variables.captureQueries = arguments.settings.captureQueries ?: true
 		variables.slowRequestMs = max( 0, val( arguments.settings.slowRequestMs ?: 1000 ) )
 		variables.slowQueryMs = max( 0, val( arguments.settings.slowQueryMs ?: 500 ) )
+		variables.captureHttp = arguments.settings.captureHttp ?: true
+		variables.slowHttpMs = max( 0, val( arguments.settings.slowHttpMs ?: 1000 ) )
+		variables.captureTasks = arguments.settings.captureTasks ?: true
 		variables.reason = ""
 		if ( !( arguments.settings.enabled ?: true ) ) {
 			variables.reason = "enabled is false"
@@ -43,6 +46,11 @@ class {
 			variables.slowRequests = new Slowest()
 			variables.slowQueries = new Slowest()
 			variables.queryMetrics = new MetricsBuffer( { maxRoutesPerHeartbeat: 20 } )
+			variables.httpMetrics = new MetricsBuffer( { maxRoutesPerHeartbeat: 20 } )
+			variables.slowHttp = new Slowest()
+			variables.taskRuns = new TaskBuffer()
+			variables.taskStarts = createObject( "java", "java.util.concurrent.ConcurrentHashMap" ).init()
+			variables.taskFailures = createObject( "java", "java.util.concurrent.ConcurrentHashMap" ).init()
 			variables.sender = new Reporter(
 				settings     = arguments.settings,
 				identity     = new AgentIdentity( arguments.settings, arguments.log ?: javacast( "null", "" ) ),
@@ -52,7 +60,15 @@ class {
 				transport    = variables.transport,
 				log          = arguments.log ?: javacast( "null", "" ),
 				agentVersion = arguments.agentVersion,
-				insight      = { inFlight: variables.inFlight, slowRequests: variables.slowRequests, queryMetrics: variables.queryMetrics, slowQueries: variables.slowQueries }
+				insight      = {
+					inFlight     : variables.inFlight,
+					slowRequests : variables.slowRequests,
+					queryMetrics : variables.queryMetrics,
+					slowQueries  : variables.slowQueries,
+					httpMetrics  : variables.httpMetrics,
+					slowHttp     : variables.slowHttp,
+					taskRuns     : variables.taskRuns
+				}
 			)
 		}
 		return this
@@ -288,6 +304,72 @@ class {
 		}
 	}
 
+	/** address: the URL that was called. Only its host and path are kept. */
+	void function recordHttp( string address = "", string method = "", numeric status = 0, numeric durationMs = 0, boolean failed = false ) {
+		if ( !variables.active || !variables.captureHttp ) {
+			return
+		}
+		try {
+			var took = max( arguments.durationMs, 0 )
+			var place = placeOf( arguments.address )
+			variables.httpMetrics.record( place.host, took, arguments.failed || arguments.status >= 500 )
+			if ( variables.slowHttpMs > 0 && took >= variables.slowHttpMs ) {
+				var slow = { "host": place.host, "method": uCase( trim( arguments.method ) ), "path": place.path, "occurredAt": moment() }
+				if ( arguments.status > 0 ) {
+					slow[ "status" ] = int( arguments.status )
+				}
+				var route = variables.inFlight.currentRoute()
+				if ( len( route ) ) {
+					slow[ "route" ] = route
+				}
+				variables.slowHttp.offer( took, slow )
+			}
+		} catch ( any e ) {
+		}
+	}
+
+	/** A scheduled task is about to run on this thread. */
+	void function taskStarted() {
+		if ( !variables.active || !variables.captureTasks ) {
+			return
+		}
+		try {
+			variables.taskStarts.put( taskKey(), variables.clock.nanoTime() )
+		} catch ( any e ) {
+		}
+	}
+
+	/** The task running on this thread threw; taskEnded() follows. */
+	void function taskFailed( string scheduler = "", string task = "", any exception ) {
+		if ( !variables.active || !variables.captureTasks || !len( arguments.task ) ) {
+			return
+		}
+		try {
+			variables.taskFailures.put( taskKey(), true )
+			if ( variables.captureErrors && !isNull( arguments.exception ) ) {
+				variables.errors.capture( arguments.exception, { "scheduler": arguments.scheduler, "task": arguments.task } )
+			}
+		} catch ( any e ) {
+		}
+	}
+
+	/** Records the run taskStarted() began on this thread; without one, or without a task name, nothing. */
+	void function taskEnded( string scheduler = "", string task = "" ) {
+		if ( !variables.active || !variables.captureTasks ) {
+			return
+		}
+		try {
+			var key = taskKey()
+			var startedAt = variables.taskStarts.remove( key )
+			var threw = variables.taskFailures.remove( key )
+			if ( isNull( startedAt ) || !len( arguments.task ) ) {
+				return
+			}
+			variables.taskRuns.record( arguments.scheduler, arguments.task, ( variables.clock.nanoTime() - startedAt ) / 1000000, !isNull( threw ) )
+		} catch ( any e ) {
+		}
+	}
+
 	private void function tally( required string route, required numeric durationMs, required boolean isError, required numeric status ) {
 		var ran = variables.inFlight.finish()
 		var dbCount = isNull( ran ) ? 0 : ran.dbCount
@@ -312,6 +394,26 @@ class {
 
 	private string function threadKey() {
 		return toString( createObject( "java", "java.lang.Thread" ).currentThread().threadId() )
+	}
+
+	/** a map key that looks like a number is not reliably found again, so it gets a letter */
+	private string function taskKey() {
+		return "t" & threadKey()
+	}
+
+	/** { host, path }: no credentials, query string or fragment. host has the port when the URL names one. */
+	private struct function placeOf( required string address ) {
+		var place = { host: "<unknown>", path: "" }
+		try {
+			var parsed = createObject( "java", "java.net.URI" ).create( trim( arguments.address ) )
+			var host = toString( parsed.getHost() ?: "" )
+			if ( len( host ) ) {
+				place.host = lCase( host ) & ( parsed.getPort() > 0 ? ":" & parsed.getPort() : "" )
+				place.path = left( toString( parsed.getRawPath() ?: "" ), 200 )
+			}
+		} catch ( any e ) {
+		}
+		return place
 	}
 
 	private struct function describeTarget( any collectorUrl ) {

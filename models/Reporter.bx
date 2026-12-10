@@ -207,6 +207,12 @@ class {
 		if ( arguments.extras.keyExists( "rawQueries" ) ) {
 			payload[ "queries" ] = queriesOf( arguments.extras.rawQueries, arguments.extras.slowQueries ?: [] )
 		}
+		if ( arguments.extras.keyExists( "rawHttp" ) ) {
+			payload[ "http" ] = httpOf( arguments.extras.rawHttp, arguments.extras.slowHttp ?: [] )
+		}
+		if ( arguments.extras.keyExists( "rawTasks" ) ) {
+			payload[ "tasks" ] = { "byTask": variables.insight.taskRuns.summarize( arguments.extras.rawTasks ) }
+		}
 		return payload
 	}
 
@@ -225,6 +231,35 @@ class {
 				var line = { "datasource": entry.datasource, "durationMs": entry.durationMs, "occurredAt": entry.occurredAt }
 				if ( variables.sendsSql ) {
 					line[ "sql" ] = withoutLiterals( entry.sql )
+				}
+				if ( entry.keyExists( "route" ) ) {
+					line[ "route" ] = entry.route
+				}
+				return line
+			} )
+		}
+		return out
+	}
+
+	private struct function httpOf( required any rawHttp, required array slowHttp ) {
+		var timings = variables.insight.httpMetrics.summarizeTimings( arguments.rawHttp )
+		var out = {
+			"count"      : timings.count,
+			"errorCount" : timings.errorCount,
+			"totalMs"    : timings.totalMs,
+			"p95Ms"      : timings.p95Ms,
+			"byHost"     : timings.byName.map( ( entry ) => {
+				return { "name": entry.name, "count": entry.count, "errorCount": entry.errorCount, "totalMs": entry.totalMs, "p95Ms": entry.p95Ms }
+			} )
+		}
+		if ( arguments.slowHttp.len() ) {
+			out[ "slowest" ] = arguments.slowHttp.map( ( entry ) => {
+				var line = { "host": entry.host, "method": entry.method, "durationMs": entry.durationMs, "occurredAt": entry.occurredAt }
+				if ( variables.sendsSql ) {
+					line[ "path" ] = entry.path
+				}
+				if ( entry.keyExists( "status" ) ) {
+					line[ "status" ] = entry.status
 				}
 				if ( entry.keyExists( "route" ) ) {
 					line[ "route" ] = entry.route
@@ -263,6 +298,19 @@ class {
 		if ( !isNull( rawQueries ) ) {
 			extras.rawQueries = rawQueries
 		}
+		if ( variables.insight.keyExists( "httpMetrics" ) ) {
+			extras.slowHttp = variables.insight.slowHttp.take()
+			var rawHttp = variables.insight.httpMetrics.take()
+			if ( !isNull( rawHttp ) ) {
+				extras.rawHttp = rawHttp
+			}
+		}
+		if ( variables.insight.keyExists( "taskRuns" ) ) {
+			var rawTasks = variables.insight.taskRuns.take()
+			if ( !isNull( rawTasks ) ) {
+				extras.rawTasks = rawTasks
+			}
+		}
 		return extras
 	}
 
@@ -275,6 +323,15 @@ class {
 		}
 		if ( arguments.extras.keyExists( "rawQueries" ) ) {
 			variables.insight.queryMetrics.merge( arguments.extras.rawQueries )
+		}
+		if ( arguments.extras.keyExists( "slowHttp" ) ) {
+			variables.insight.slowHttp.restore( arguments.extras.slowHttp )
+		}
+		if ( arguments.extras.keyExists( "rawHttp" ) ) {
+			variables.insight.httpMetrics.merge( arguments.extras.rawHttp )
+		}
+		if ( arguments.extras.keyExists( "rawTasks" ) ) {
+			variables.insight.taskRuns.merge( arguments.extras.rawTasks )
 		}
 	}
 

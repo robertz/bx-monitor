@@ -1,0 +1,45 @@
+/**
+ * Times the HTTP calls the app makes, from the runtime's onHTTPResponse and
+ * onHTTPError (a call that got no answer fires only the second). Both carry
+ * the call under data.result. Only the URL, method, status and time are read:
+ * never a header or a body.
+ */
+class {
+
+	function configure() {
+	}
+
+	function onHTTPResponse( data ) {
+		try {
+			note( arguments.data, false )
+		} catch ( any e ) {
+		}
+	}
+
+	function onHTTPError( data ) {
+		try {
+			note( arguments.data, true )
+		} catch ( any e ) {
+		}
+	}
+
+	private void function note( required any data, required boolean failed ) {
+		if ( !server.keyExists( "bxMonitorAgent" ) || !server.bxMonitorAgent.isActive() ) {
+			return
+		}
+		var outcome = arguments.data.result ?: ""
+		if ( !isStruct( outcome ) ) {
+			return
+		}
+		var took = outcome.executionTime ?: ""
+		if ( !isNumeric( took ) ) {
+			return
+		}
+		var sent = outcome.request ?: ""
+		if ( !isStruct( sent ) ) {
+			sent = {}
+		}
+		server.bxMonitorAgent.recordHttp( toString( sent.URL ?: "" ), toString( sent.method ?: "" ), val( outcome.statusCode ?: 0 ), took, arguments.failed )
+	}
+
+}

@@ -1,0 +1,70 @@
+/**
+ * Times scheduled task runs. The runtime announces schedulerBeforeAnyTask,
+ * then schedulerOnAnyTaskError when the task threw, then schedulerAfterAnyTask
+ * either way, all on the thread that runs the task. Its own task stats are
+ * not yet updated when these fire, so the run is timed here.
+ */
+class {
+
+	function configure() {
+	}
+
+	function schedulerBeforeAnyTask( data ) {
+		try {
+			if ( watching() ) {
+				server.bxMonitorAgent.taskStarted()
+			}
+		} catch ( any e ) {
+		}
+	}
+
+	function schedulerOnAnyTaskError( data ) {
+		try {
+			if ( !watching() ) {
+				return
+			}
+			var names = namesOf( arguments.data.task ?: javacast( "null", "" ) )
+			server.bxMonitorAgent.taskFailed( names.scheduler, names.task, arguments.data.exception ?: javacast( "null", "" ) )
+		} catch ( any e ) {
+		}
+	}
+
+	function schedulerAfterAnyTask( data ) {
+		try {
+			if ( !watching() ) {
+				return
+			}
+			var ran = javacast( "null", "" )
+			try {
+				ran = arguments.data.task
+			} catch ( any e ) {
+			}
+			var names = namesOf( ran ?: javacast( "null", "" ) )
+			server.bxMonitorAgent.taskEnded( names.scheduler, names.task )
+		} catch ( any e ) {
+		}
+	}
+
+	private boolean function watching() {
+		return server.keyExists( "bxMonitorAgent" ) && server.bxMonitorAgent.isActive()
+	}
+
+	/** task is "" when the event's task cannot be read. */
+	private struct function namesOf( any ran ) {
+		var names = { scheduler: "", task: "" }
+		if ( isNull( arguments.ran ) ) {
+			return names
+		}
+		try {
+			names.task = toString( arguments.ran.getName() )
+		} catch ( any e ) {
+			return names
+		}
+		try {
+			names.scheduler = toString( arguments.ran.getScheduler().getSchedulerName() )
+		} catch ( any e ) {
+		}
+		return names
+	}
+
+}

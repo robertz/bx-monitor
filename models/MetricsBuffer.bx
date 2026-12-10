@@ -138,18 +138,20 @@ class {
 		return summary
 	}
 
-	/** For a buffer that times something other than requests: { count, totalMs, p95Ms, byName: [ { name, count, totalMs, p95Ms } ] } */
+	/** For a buffer that times something other than requests: { count, errorCount, totalMs, p95Ms, byName: [ { name, count, errorCount, totalMs, p95Ms } ] } */
 	struct function summarizeTimings( required any raw ) {
 		var total = emptyBuckets()
 		var count = 0
 		var totalMicros = 0
+		var errorCount = 0
 		var byName = []
 		for ( var name in arguments.raw.keySet().toArray() ) {
 			var entry = readCell( name, arguments.raw.get( name ) )
 			addBuckets( total, entry.buckets )
 			count += entry.count
 			totalMicros += entry.totalMicros
-			byName.append( { name: name, count: entry.count, totalMs: round( entry.totalMicros / 1000 ), p95Ms: percentile( entry.buckets, entry.count, 0.95 ) } )
+			errorCount += entry.errorCount
+			byName.append( { name: name, count: entry.count, errorCount: entry.errorCount, totalMs: round( entry.totalMicros / 1000 ), p95Ms: percentile( entry.buckets, entry.count, 0.95 ) } )
 		}
 		byName.sort( ( a, b ) => {
 			if ( a.count != b.count ) {
@@ -157,7 +159,7 @@ class {
 			}
 			return compare( a.name, b.name )
 		} )
-		return { count: count, totalMs: round( totalMicros / 1000 ), p95Ms: percentile( total, count, 0.95 ), byName: byName }
+		return { count: count, errorCount: errorCount, totalMs: round( totalMicros / 1000 ), p95Ms: percentile( total, count, 0.95 ), byName: byName }
 	}
 
 	private struct function routeLine( required string route, required struct entry ) {
