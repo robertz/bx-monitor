@@ -494,7 +494,10 @@ class {
 		}
 	}
 
-	/** The name it is installed under (bx-mysql), which is what people know it by; the runtime's own name for it is its mapping. */
+	/**
+	 * The name it is installed under (bx-mysql), which is what people know it by; the runtime's own name for it is its mapping.
+	 * A private ForgeBox package's slug ends in @owner, which is not part of that name.
+	 */
 	private string function moduleSlug( required string name, required any record ) {
 		try {
 			var home = toString( arguments.record.physicalPath ?: "" )
@@ -503,7 +506,7 @@ class {
 				if ( fileExists( descriptor ) ) {
 					var slug = jsonDeserialize( fileRead( descriptor ) ).slug ?: ""
 					if ( isSimpleValue( slug ) && len( trim( slug ) ) ) {
-						return trim( slug )
+						return listFirst( trim( slug ), "@" )
 					}
 				}
 				return listLast( home, "/\" )
