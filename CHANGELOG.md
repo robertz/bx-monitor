@@ -1,5 +1,11 @@
 # Changelog
 
+**Unreleased**
+
+- Outbound HTTP calls: every call the app makes with BoxLang's HTTP client is counted and timed per host (`captureHttp`), a `5xx` or a call that got no answer counting as an error. A call slower than `slowHttpMs` (1000) is listed with its host, method, path and status; the query string and headers are never sent.
+- Scheduled tasks: each task's runs are counted and timed per scheduler and task (`captureTasks`), and a run that throws is reported as an error with the scheduler and task as its context.
+- The protocol's new `http` and `tasks` fields are optional and `protocolVersion` stays 1.
+
 **0.3.0**
 
 - Slowest requests: a request slower than `slowRequestMs` (1000) is listed by itself, with its status and database time.

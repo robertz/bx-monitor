@@ -1,0 +1,22 @@
+/** Stands in for BoxLang's ScheduledTask and its scheduler in a scheduler task event. */
+class {
+
+	function init( string name = "nightly", string schedulerName = "AppScheduler" ) {
+		variables.taskName = arguments.name
+		variables.schedulerName = arguments.schedulerName
+		return this
+	}
+
+	function getName() {
+		return variables.taskName
+	}
+
+	function getScheduler() {
+		return this
+	}
+
+	function getSchedulerName() {
+		return variables.schedulerName
+	}
+
+}

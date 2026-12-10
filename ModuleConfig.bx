@@ -50,6 +50,12 @@ class {
 			captureQueries        : true,
 			// a query slower than this is listed by itself, its literals removed; 0: none are
 			slowQueryMs           : 500,
+			// false: the HTTP calls the app makes are not counted or timed
+			captureHttp           : true,
+			// an HTTP call slower than this is listed by itself, without its query string; 0: none are
+			slowHttpMs            : 1000,
+			// false: scheduled task runs are not counted or timed, and a task that throws is not reported
+			captureTasks          : true,
 			// "": <BoxLang home>/bx-monitor/agent-id; under CommandBox, the server's folder
 			agentIdFile           : ""
 		};
@@ -62,7 +68,9 @@ class {
 			{ class: "interceptors.RuntimeListener", properties: {} },
 			{ class: "interceptors.RequestListener", properties: {} },
 			{ class: "interceptors.ErrorListener", properties: {} },
-			{ class: "interceptors.QueryListener", properties: {} }
+			{ class: "interceptors.QueryListener", properties: {} },
+			{ class: "interceptors.HttpListener", properties: {} },
+			{ class: "interceptors.TaskListener", properties: {} }
 		];
 	}
 

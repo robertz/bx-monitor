@@ -107,6 +107,17 @@ Added since the first release of v1. An emitter sends each only when it has some
     "p95Ms": 0,
     "byDatasource": [ { "name": "main", "count": 0, "totalMs": 0, "p95Ms": 0 } ],
     "slowest": [ { "sql": "SELECT * FROM feeds WHERE id = ?", "datasource": "main", "durationMs": 1830, "route": "GET /reports/:id", "occurredAt": "…" } ]
+  },
+  "http": {
+    "count": 0,
+    "errorCount": 0,
+    "totalMs": 0,
+    "p95Ms": 0,
+    "byHost": [ { "name": "api.example.com", "count": 0, "errorCount": 0, "totalMs": 0, "p95Ms": 0 } ],
+    "slowest": [ { "host": "api.example.com", "method": "POST", "path": "/v1/users/7", "status": 200, "durationMs": 1450, "route": "GET /reports/:id", "occurredAt": "…" } ]
+  },
+  "tasks": {
+    "byTask": [ { "scheduler": "AppScheduler", "name": "nightly", "count": 0, "errorCount": 0, "totalMs": 0, "maxMs": 0, "lastRunAt": "…" } ]
   }
 }
 ```
@@ -116,6 +127,8 @@ Added since the first release of v1. An emitter sends each only when it has some
 - `requests.dbCount`, `requests.dbMs`, and the same two on a `byRoute` entry: queries run by those requests, and the total time they took, in milliseconds. Left out when the emitter saw no queries. They count only queries run inside a request, so they are never more than `queries.count` and `queries.totalMs`.
 - `requests.slowest`: up to five requests of the interval that took longer than the emitter's threshold, slowest first. `occurredAt` is when the request finished. `status` is left out when the emitter doesn't know it; `dbMs` and `dbCount` when it saw no queries for that request.
 - `queries`: every query the emitter saw in the interval, whether or not a request ran it. Present only when there was at least one. `p95Ms` is a histogram bucket's upper bound, like the request percentiles. `slowest` is up to five queries over the emitter's threshold, slowest first; `occurredAt` is when the query finished. `sql` has every literal replaced with `?` and is at most 500 characters; it is left out when the emitter is set to send no error detail. `datasource` is `<inline>` when the query defined its own datasource instead of naming one. `route` is left out when no request ran the query.
+- `http`: every HTTP call the server made in the interval, whether or not a request made it. Present only when there was at least one. `errorCount` counts calls answered with `5xx` and calls that got no answer (connection refused, timeout). `byHost[].name` is the host in lower case, with `:port` when the URL named one, or `<unknown>` when the URL could not be read; at most 200 hosts are told apart in one interval, the rest are `<other>`. `p95Ms` is a histogram bucket's upper bound. `slowest` is up to five calls over the emitter's threshold, slowest first; `occurredAt` is when the call ended. `path` has no query string or fragment and is at most 200 characters; it is left out when the emitter is set to send no error detail. `status` is left out when the emitter doesn't know it; an emitter may send the status its HTTP client made up for a call that got no answer (BoxLang: `502`, `408`). `route` is left out when no request made the call.
+- `tasks`: the scheduled task runs that ended in the interval. Present only when there was at least one. `byTask` is sorted by `scheduler`, then `name`; `scheduler` is `""` when the task has none. `errorCount` counts runs that threw. `totalMs` and `maxMs` are the total and the longest run of the interval, and `lastRunAt` is when the latest one ended. At most 100 tasks are told apart in one interval; the rest are summed under `scheduler` `""`, `name` `<other>`. A run that threw is also an entry in `errors`, with the task's exception and a `context` of `{ "scheduler", "task" }`.
 - **A long-running request** is reported once per request, as an entry in `errors` with `type` `bx-monitor.LongRequest`: its `stackTrace` is where the request's thread was when the heartbeat was built, and its `context` is `{ "route", "method", "runningMs" }`, where `runningMs` is how long it had been running when it was reported. Its fingerprint groups requests stuck in the same place. A collector that treats it as any other error will count it among errors and announce it as a new one; that is intended, but a collector may label it differently.
 
 ### Status semantics (computed by the collector)

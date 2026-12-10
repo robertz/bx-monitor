@@ -1,0 +1,113 @@
+/**
+ * Scheduled task runs of the current interval: per task a count, an error
+ * count, the total and longest time and when it last ran. Fixed size per
+ * task, and the intervals of heartbeats that couldn't be sent add up.
+ */
+class {
+
+	static {
+		MAX_TASKS    = 100
+		OTHER        = "<other>"
+		COUNT        = 0
+		ERRORS       = 1
+		TOTAL_MICROS = 2
+		MAX_MICROS   = 3
+		LAST_RUN_MS  = 4
+		SLOTS        = 5
+	}
+
+	function init() {
+		variables.separator = char( 10 )
+		variables.clock = createObject( "java", "java.lang.System" )
+		variables.current = createObject( "java", "java.util.concurrent.atomic.AtomicReference" ).init( newState() )
+		return this
+	}
+
+	void function record( required string scheduler, required string name, required numeric durationMs, boolean isError = false ) {
+		try {
+			var cell = cellFor( variables.current.get(), arguments.scheduler & variables.separator & arguments.name )
+			var micros = javacast( "long", max( arguments.durationMs, 0 ) * 1000 )
+			cell.incrementAndGet( javacast( "int", static.COUNT ) )
+			if ( arguments.isError ) {
+				cell.incrementAndGet( javacast( "int", static.ERRORS ) )
+			}
+			cell.addAndGet( javacast( "int", static.TOTAL_MICROS ), micros )
+			raise( cell, static.MAX_MICROS, micros )
+			raise( cell, static.LAST_RUN_MS, javacast( "long", variables.clock.currentTimeMillis() ) )
+		} catch ( any e ) {
+		}
+	}
+
+	/** The interval so far, or null when no task ran. A new interval starts. */
+	any function take() {
+		var taken = variables.current.getAndSet( newState() )
+		if ( taken.isEmpty() ) {
+			return
+		}
+		return taken
+	}
+
+	void function merge( required any raw ) {
+		var state = variables.current.get()
+		for ( var pair in arguments.raw.entrySet().toArray() ) {
+			var from = pair.getValue()
+			var into = cellFor( state, pair.getKey() )
+			for ( var slot in [ static.COUNT, static.ERRORS, static.TOTAL_MICROS ] ) {
+				into.addAndGet( javacast( "int", slot ), from.get( javacast( "int", slot ) ) )
+			}
+			raise( into, static.MAX_MICROS, from.get( javacast( "int", static.MAX_MICROS ) ) )
+			raise( into, static.LAST_RUN_MS, from.get( javacast( "int", static.LAST_RUN_MS ) ) )
+		}
+	}
+
+	/** [ { scheduler, name, count, errorCount, totalMs, maxMs, lastRunAt } ], by scheduler and name */
+	array function summarize( required any raw ) {
+		var lines = []
+		var Instant = createObject( "java", "java.time.Instant" )
+		var seconds = createObject( "java", "java.time.temporal.ChronoUnit" ).SECONDS
+		for ( var pair in arguments.raw.entrySet().toArray() ) {
+			var key = toString( pair.getKey() )
+			var cell = pair.getValue()
+			var cut = find( variables.separator, key )
+			lines.append( {
+				"scheduler"  : cut > 1 ? left( key, cut - 1 ) : "",
+				"name"       : mid( key, cut + 1, len( key ) ),
+				"count"      : int( cell.get( javacast( "int", static.COUNT ) ) ),
+				"errorCount" : int( cell.get( javacast( "int", static.ERRORS ) ) ),
+				"totalMs"    : round( cell.get( javacast( "int", static.TOTAL_MICROS ) ) / 1000 ),
+				"maxMs"      : round( cell.get( javacast( "int", static.MAX_MICROS ) ) / 1000 ),
+				"lastRunAt"  : Instant.ofEpochMilli( cell.get( javacast( "int", static.LAST_RUN_MS ) ) ).truncatedTo( seconds ).toString()
+			} )
+		}
+		lines.sort( ( a, b ) => {
+			var byScheduler = compare( a.scheduler, b.scheduler )
+			return byScheduler != 0 ? byScheduler : compare( a.name, b.name )
+		} )
+		return lines
+	}
+
+	private any function newState() {
+		return createObject( "java", "java.util.concurrent.ConcurrentHashMap" ).init()
+	}
+
+	private any function cellFor( required any state, required string key ) {
+		var cell = arguments.state.get( arguments.key )
+		if ( !isNull( cell ) ) {
+			return cell
+		}
+		var kept = arguments.state.size() >= static.MAX_TASKS ? variables.separator & static.OTHER : arguments.key
+		var fresh = createObject( "java", "java.util.concurrent.atomic.AtomicLongArray" ).init( javacast( "int", static.SLOTS ) )
+		var existing = arguments.state.putIfAbsent( kept, fresh )
+		return isNull( existing ) ? fresh : existing
+	}
+
+	private void function raise( required any cell, required numeric slot, required numeric value ) {
+		var index = javacast( "int", arguments.slot )
+		var wanted = javacast( "long", arguments.value )
+		var seen = arguments.cell.get( index )
+		while ( wanted > seen && !arguments.cell.compareAndSet( index, javacast( "long", seen ), wanted ) ) {
+			seen = arguments.cell.get( index )
+		}
+	}
+
+}

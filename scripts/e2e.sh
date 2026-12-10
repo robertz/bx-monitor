@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # End to end on a real MiniServer: installs this checkout into a scratch
 # BoxLang home, points it at examples/stub-collector.bxs, makes a few
-# requests (one of them failing) and prints what the collector received.
-# Non-zero unless register, heartbeat and deregister all arrived.
+# requests (one of them failing), makes two outbound HTTP calls, runs a
+# scheduler with one task that works and one that throws, and prints what the
+# collector received. Non-zero unless register, heartbeat and deregister all
+# arrived, with the calls and the task runs in a heartbeat.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
@@ -31,6 +33,23 @@ cat > "$WORK/home/config/boxlang.json" <<JSON
 JSON
 echo '<bx:output>hello #now()#</bx:output>' > "$WORK/web/index.bxm"
 echo '<bx:script>throw( type = "Demo.Failure", message = "boom password=hunter2", detail = "GET /x?token=abc123" )</bx:script>' > "$WORK/web/boom.bxm"
+cat > "$WORK/web/calls.bxm" <<BXM
+<bx:http url="http://127.0.0.1:$COLLECTOR_PORT/ping?token=abc123" result="answered" timeout="3">
+<bx:http url="http://127.0.0.1:1/nobody-home" result="refused" timeout="2">
+<bx:output>#answered.statusCode# #refused.statusCode#</bx:output>
+BXM
+cat > "$WORK/web/E2EScheduler.bx" <<'BX'
+class {
+	property name="scheduler";
+
+	function configure() {
+		scheduler.setSchedulerName( "E2EScheduler" )
+		scheduler.task( "works" ).call( () => { return "fine" } ).everySecond()
+		scheduler.task( "throws" ).call( () => { throw( type = "Demo.TaskFailure", message = "task boom password=hunter2" ) } ).everySecond()
+	}
+}
+BX
+echo '<bx:script>schedulerStart( "E2EScheduler", "E2EScheduler", true ); echo( "started" )</bx:script>' > "$WORK/web/tasks.bxm"
 
 boxlang examples/stub-collector.bxs "$COLLECTOR_PORT" 5 > "$WORK/collector.log" 2>&1 &
 COLLECTOR_PID=$!
@@ -45,6 +64,8 @@ for _ in $(seq 1 60); do
 done
 curl -s -o /dev/null -m 3 "http://127.0.0.1:$WEB_PORT/index.bxm?secret=q"
 curl -s -o /dev/null -m 3 "http://127.0.0.1:$WEB_PORT/boom.bxm"
+echo "calls.bxm answered: $(curl -s -m 10 "http://127.0.0.1:$WEB_PORT/calls.bxm" | tr -d '\n' | cut -c1-200)"
+echo "tasks.bxm answered: $(curl -s -m 10 "http://127.0.0.1:$WEB_PORT/tasks.bxm" | tr -d '\n' | cut -c1-200)"
 sleep 8
 kill "$SERVER_PID"
 for _ in $(seq 1 20); do
@@ -62,6 +83,14 @@ for endpoint in register heartbeat deregister; do
 		echo "ok: $endpoint received"
 	else
 		echo "MISSING: $endpoint"
+		status=1
+	fi
+done
+for sent in '"byHost"' '"127.0.0.1:1"' '"byTask"' '"E2EScheduler"' 'Demo.TaskFailure'; do
+	if grep -q "$sent" "$WORK/collector.log"; then
+		echo "ok: $sent sent"
+	else
+		echo "MISSING: $sent"
 		status=1
 	fi
 done

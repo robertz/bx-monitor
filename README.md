@@ -79,6 +79,9 @@ Use `${env.NAME}` or `${env.NAME:default}` with a non-empty default. BoxLang 1.1
 | `longRequestMs` | `30000` | A request still running after this long is reported once, as an error of type `bx-monitor.LongRequest` whose stack trace is where the request is. `0` never reports one. |
 | `captureQueries` | `true` | `false`: queries are not counted or timed. |
 | `slowQueryMs` | `500` | A query slower than this is listed by itself with its SQL, literals removed, up to five per heartbeat. `0` lists none. |
+| `captureHttp` | `true` | `false`: the HTTP calls the app makes are not counted or timed. |
+| `slowHttpMs` | `1000` | An outbound HTTP call slower than this is listed by itself (host, method, path, status), up to five per heartbeat. `0` lists none. |
+| `captureTasks` | `true` | `false`: scheduled task runs are not counted or timed, and a task that throws is not reported. |
 | `agentIdFile` | `""` | Where the agent id is kept. Empty means `<BoxLang home>/bx-monitor/agent-id`, or under CommandBox the server's folder (see [Agent id](#agent-id)). |
 
 ## See exactly what is sent
@@ -195,6 +198,15 @@ Percentiles say that something was slow. These say what.
 
 What is sent of a query: the SQL **as your code wrote it**, never with parameter values (`:id` and `?` stay as they are), and with every single-quoted string and every number replaced by `?`, cut to 500 characters. `WHERE email = 'bob@example.com' AND id = 42` leaves as `WHERE email = ? AND id = ?`. Table and column names are sent. With `errorDetail: "none"` no SQL is sent at all, only the datasource and the time. One thing is not caught: MySQL accepts a string in double quotes (`WHERE email = "bob@example.com"`), and a double-quoted value is left alone because everywhere else it is a column name. If your SQL has those, use `slowQueryMs: 0` or `errorDetail: "none"`.
 
+## Outbound HTTP calls and scheduled tasks
+
+What a server does besides answering its own requests.
+
+- **Outbound HTTP calls.** Every call made with BoxLang's HTTP client (`bx:http`, `http()`) is counted and timed by the host it went to, with the port when the URL names one. A `5xx` answer, a refused connection and a timeout count as errors; a `4xx` does not. A call slower than `slowHttpMs` is listed with its host, method, path, status, duration and the route that made it. Calls made with a Java client directly are not seen.
+- **Scheduled tasks.** Each run of a task in a BoxLang scheduler is counted and timed, by scheduler and task name: runs, failed runs, total and longest time, and when it last ran. A run that throws is also reported as an error, with the task's own exception and `{ scheduler, task }` as its context, so a task that fails on every run reports an error on every run. The collector can tell a task that has stopped running from one that last ran on another server.
+
+What is sent of a call: the host, the method, the status, the time, and the path. Never the query string, a header, a body, or a user name and password written into the URL. The path is sent as it was called, so an id in it (`/v1/users/7`) is sent; it is cut to 200 characters and left out entirely with `errorDetail: "none"`.
+
 ## How it works
 
 - **One background thread** runs the reporting loop, and no request thread ever touches the network. `onRuntimeStart` starts the loop. The module's `onUnload`, or a JVM shutdown hook when the process is stopped by a signal without unloading its modules (a BoxExpress app), stops it, waits up to a second for a cycle that is under way, and sends the goodbye with a 2 second limit; nothing is sent after the goodbye.
@@ -222,7 +234,8 @@ On BoxLang 1.19.0 (`scripts/e2e.sh` runs this against MiniServer):
 - `onError` is not followed by `onRequestEnd`, so a failed request is recorded from `onError`.
 - CLI scripts also announce request events; they are not counted as requests.
 - Listening for BoxExpress's events when BoxExpress isn't installed is harmless.
-- On boxlang-express 0.2.32 (`scripts/e2e-boxexpress.sh`): requests arrive under their route pattern, concurrent ones are all counted, thrown errors arrive redacted, and `SIGTERM` sends the goodbye.
+- Outbound calls and scheduled tasks arrive from MiniServer: a `bx:http` call that was answered and one that was refused, and a scheduler's tasks with the exception of the one that throws. A refused call fires `onHTTPError` and not `onHTTPResponse`. Not yet run under CommandBox.
+- On boxlang-express 0.2.32 (`scripts/e2e-boxexpress.sh`): requests arrive under their route pattern, concurrent ones are all counted, thrown errors arrive redacted, and `SIGTERM` sends the goodbye. Outbound calls and a scheduler's task runs arrive too, a slow call under the route pattern of the request that made it.
 - On CommandBox 6.3.5 with BoxLang 1.20.0 and a ColdBox 8.2 app: `runtimeType` is `commandbox`, registration, heartbeats and checks arrive, requests arrive under their ColdBox route pattern, errors ColdBox's handler caught arrive redacted, and `box server stop` sends the goodbye.
 
 ## BoxExpress

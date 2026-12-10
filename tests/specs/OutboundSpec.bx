@@ -1,0 +1,276 @@
+/**
+ * What a heartbeat says about the work a server does outside its requests'
+ * own code: the HTTP calls it makes and the scheduled tasks it runs. Driven
+ * through the listeners with events shaped like BoxLang 1.19's, against a
+ * stub collector.
+ */
+class extends="testbox.system.BaseSpec" {
+
+	function boot( struct overrides = {} ) {
+		var settings = duplicate( getModuleInfo( "bxMonitor" ).settings )
+		settings.collectorUrl = variables.stub.baseUrl()
+		settings.apiKey = "k"
+		settings.serverName = "spec-server"
+		settings.timeoutMs = 1000
+		settings.agentIdFile = variables.folder & "/agent-id"
+		settings.append( arguments.overrides, true )
+		variables.agent = new bxModules.bxMonitor.models.Agent( settings, new tests.helpers.FakeLog() )
+		server.bxMonitorAgent = variables.agent
+		variables.requests = new bxModules.bxMonitor.interceptors.RequestListener()
+		variables.calls = new bxModules.bxMonitor.interceptors.HttpListener()
+		variables.tasks = new bxModules.bxMonitor.interceptors.TaskListener()
+	}
+
+	function called( required string target, numeric status = 200, numeric ms = 40, string method = "GET" ) {
+		variables.calls.onHTTPResponse( { result: { requestID: createUUID(), request: { URL: arguments.target, method: arguments.method, headers: { Authorization: [ "Bearer hunter2" ] } }, statusCode: arguments.status, executionTime: arguments.ms } } )
+	}
+
+	function unreachable( required string target, numeric status = 502, numeric ms = 2 ) {
+		variables.calls.onHTTPError( { result: { requestID: createUUID(), request: { URL: arguments.target, method: "GET" }, statusCode: arguments.status, executionTime: arguments.ms, errorDetail: "Connection refused" } } )
+	}
+
+	function ranTask( string name = "nightly", string schedulerName = "AppScheduler", numeric ms = 0, any failure ) {
+		var task = new tests.helpers.FakeTask( arguments.name, arguments.schedulerName )
+		variables.tasks.schedulerBeforeAnyTask( { task: task } )
+		if ( arguments.ms > 0 ) {
+			sleep( arguments.ms )
+		}
+		if ( !isNull( arguments.failure ) ) {
+			variables.tasks.schedulerOnAnyTaskError( { task: task, exception: arguments.failure } )
+		}
+		variables.tasks.schedulerAfterAnyTask( { task: task, result: createObject( "java", "java.util.Optional" ).empty() } )
+	}
+
+	function heartbeat() {
+		variables.agent.reporter().cycle()
+		variables.agent.reporter().cycle()
+		return variables.stub.received( "/api/v1/heartbeat" ).last().body
+	}
+
+	function next() {
+		variables.agent.reporter().cycle()
+		return variables.stub.received( "/api/v1/heartbeat" ).last().body
+	}
+
+	function sentText() {
+		return variables.stub.received( "/api/v1/heartbeat" ).last().raw
+	}
+
+	function run() {
+
+		describe( "What a heartbeat says about work outside the request", () => {
+
+			beforeEach( () => {
+				variables.stub = new tests.helpers.StubCollector()
+				variables.folder = getTempDirectory() & "bx-monitor-spec-" & createUUID()
+				directoryCreate( variables.folder )
+				variables.hadAgent = server.keyExists( "bxMonitorAgent" )
+				if ( variables.hadAgent ) {
+					variables.previousAgent = server.bxMonitorAgent
+				}
+			} )
+
+			afterEach( () => {
+				if ( variables.hadAgent ) {
+					server.bxMonitorAgent = variables.previousAgent
+				} else {
+					server.delete( "bxMonitorAgent" )
+				}
+				variables.agent.shutdown()
+				variables.stub.stop()
+				directoryDelete( variables.folder, true )
+			} )
+
+			describe( "outbound HTTP calls", () => {
+
+				it( "are left out when the server made none", () => {
+					boot()
+					expect( heartbeat().keyExists( "http" ) ).toBeFalse()
+				} )
+
+				it( "are counted and timed per host, a 5xx and a call that got no answer as errors", () => {
+					boot()
+					called( "https://api.example.com/v1/users", 200, 40 )
+					called( "https://api.example.com/v1/orders", 503, 60 )
+					called( "https://api.example.com/v1/missing", 404, 10 )
+					unreachable( "http://10.0.0.5:8080/health" )
+					var http = heartbeat().http
+					expect( http.count ).toBe( 4 )
+					expect( http.errorCount ).toBe( 2 )
+					expect( http.totalMs ).toBe( 112 )
+					expect( http.byHost.len() ).toBe( 2 )
+					expect( http.byHost[ 1 ].name ).toBe( "api.example.com" )
+					expect( http.byHost[ 1 ].count ).toBe( 3 )
+					expect( http.byHost[ 1 ].errorCount ).toBe( 1 )
+					expect( http.byHost[ 1 ].totalMs ).toBe( 110 )
+					expect( http.byHost[ 1 ].p95Ms ).toBe( 75 )
+					expect( http.byHost[ 2 ].name ).toBe( "10.0.0.5:8080" )
+					expect( http.byHost[ 2 ].errorCount ).toBe( 1 )
+					expect( http.keyExists( "slowest" ) ).toBeFalse()
+				} )
+
+				it( "lists a slow call with its host, method, path, status and the route that made it", () => {
+					boot( { slowHttpMs: 100 } )
+					variables.requests.onExpressRequestStart( { req: { method: "GET", routePattern: "/feeds/:id" }, method: "GET", path: "/feeds/42" } )
+					called( "https://api.example.com/v1/users/7?token=secret##frag", 200, 450, "post" )
+					called( "https://api.example.com/v1/quick", 200, 20 )
+					variables.requests.onExpressRequestEnd( { method: "GET", path: "/feeds/42", route: "GET /feeds/:id", status: 200, durationMs: 500 } )
+					var slowest = heartbeat().http.slowest
+					expect( slowest.len() ).toBe( 1 )
+					expect( slowest[ 1 ].host ).toBe( "api.example.com" )
+					expect( slowest[ 1 ].method ).toBe( "POST" )
+					expect( slowest[ 1 ].path ).toBe( "/v1/users/7" )
+					expect( slowest[ 1 ].status ).toBe( 200 )
+					expect( slowest[ 1 ].durationMs ).toBe( 450 )
+					expect( slowest[ 1 ].route ).toBe( "GET /feeds/:id" )
+					expect( slowest[ 1 ].keyExists( "occurredAt" ) ).toBeTrue()
+				} )
+
+				it( "never sends a query string, a header or credentials from the URL", () => {
+					boot( { slowHttpMs: 100 } )
+					called( "https://bob:hunter2@api.example.com/v1/users?token=secret", 200, 450 )
+					var http = heartbeat().http
+					expect( http.byHost[ 1 ].name ).toBe( "api.example.com" )
+					expect( http.slowest[ 1 ].keyExists( "route" ) ).toBeFalse()
+					expect( sentText() ).notToInclude( "secret" )
+					expect( sentText() ).notToInclude( "hunter2" )
+				} )
+
+				it( "sends no path when errorDetail is none", () => {
+					boot( { slowHttpMs: 100, errorDetail: "none" } )
+					called( "https://api.example.com/v1/users/7", 200, 450 )
+					var slow = heartbeat().http.slowest[ 1 ]
+					expect( slow.keyExists( "path" ) ).toBeFalse()
+					expect( slow.host ).toBe( "api.example.com" )
+				} )
+
+				it( "lists no call by itself when slowHttpMs is 0", () => {
+					boot( { slowHttpMs: 0 } )
+					called( "https://api.example.com/v1/users", 200, 9000 )
+					expect( heartbeat().http.keyExists( "slowest" ) ).toBeFalse()
+				} )
+
+				it( "sees nothing when captureHttp is false", () => {
+					boot( { captureHttp: false } )
+					called( "https://api.example.com/v1/users", 200, 4500 )
+					expect( heartbeat().keyExists( "http" ) ).toBeFalse()
+				} )
+
+				it( "never throws on an event it cannot read, and counts a URL it cannot read under <unknown>", () => {
+					boot()
+					variables.calls.onHTTPResponse( javacast( "null", "" ) )
+					variables.calls.onHTTPResponse( {} )
+					variables.calls.onHTTPError( { result: "nope" } )
+					variables.calls.onHTTPResponse( { result: { request: { URL: "https://api.example.com/x" }, statusCode: 200, executionTime: "soon" } } )
+					called( "not a url at all", 200, 5 )
+					var http = heartbeat().http
+					expect( http.count ).toBe( 1 )
+					expect( http.byHost[ 1 ].name ).toBe( "<unknown>" )
+				} )
+
+				it( "sends the interval's calls with the next heartbeat when one could not be delivered", () => {
+					boot( { slowHttpMs: 100 } )
+					variables.agent.reporter().cycle()
+					variables.stub.respond( "/api/v1/heartbeat", [ { status: 500 }, { status: 204 } ] )
+					called( "https://api.example.com/v1/users", 503, 300 )
+					variables.agent.reporter().cycle()
+					var http = next().http
+					expect( http.count ).toBe( 1 )
+					expect( http.errorCount ).toBe( 1 )
+					expect( http.slowest.len() ).toBe( 1 )
+				} )
+
+			} )
+
+			describe( "scheduled tasks", () => {
+
+				it( "are left out when none ran", () => {
+					boot()
+					expect( heartbeat().keyExists( "tasks" ) ).toBeFalse()
+				} )
+
+				it( "are counted and timed per task, by scheduler and name", () => {
+					boot()
+					ranTask( "nightly", "AppScheduler", 40 )
+					ranTask( "nightly", "AppScheduler" )
+					ranTask( "cleanup", "AppScheduler" )
+					ranTask( "nightly", "OtherScheduler" )
+					var beat = heartbeat()
+					var byTask = beat.tasks.byTask
+					expect( byTask.len() ).toBe( 3 )
+					expect( byTask[ 1 ].scheduler ).toBe( "AppScheduler" )
+					expect( byTask[ 1 ].name ).toBe( "cleanup" )
+					expect( byTask[ 2 ].name ).toBe( "nightly" )
+					expect( byTask[ 2 ].count ).toBe( 2 )
+					expect( byTask[ 2 ].errorCount ).toBe( 0 )
+					expect( byTask[ 2 ].totalMs ).toBeGTE( 35 )
+					expect( byTask[ 2 ].maxMs ).toBeGTE( 35 )
+					expect( byTask[ 2 ].maxMs ).toBeLTE( byTask[ 2 ].totalMs )
+					expect( left( byTask[ 2 ].lastRunAt, 2 ) ).toBe( "20" )
+					expect( byTask[ 3 ].scheduler ).toBe( "OtherScheduler" )
+					expect( beat.errors.len() ).toBe( 0 )
+				} )
+
+				it( "counts a run that threw as an error and reports its exception with the scheduler and task", () => {
+					boot()
+					ranTask( "nightly", "AppScheduler", 0, { type: "Feeds.Timeout", message: "the feed never answered" } )
+					ranTask( "nightly", "AppScheduler" )
+					var beat = heartbeat()
+					expect( beat.tasks.byTask[ 1 ].count ).toBe( 2 )
+					expect( beat.tasks.byTask[ 1 ].errorCount ).toBe( 1 )
+					expect( beat.errors.len() ).toBe( 1 )
+					expect( beat.errors[ 1 ].type ).toBe( "Feeds.Timeout" )
+					expect( beat.errors[ 1 ].context.scheduler ).toBe( "AppScheduler" )
+					expect( beat.errors[ 1 ].context.task ).toBe( "nightly" )
+				} )
+
+				it( "counts a failed run without reporting its exception when captureErrors is false", () => {
+					boot( { captureErrors: false } )
+					ranTask( "nightly", "AppScheduler", 0, { type: "Feeds.Timeout", message: "x" } )
+					var beat = heartbeat()
+					expect( beat.tasks.byTask[ 1 ].errorCount ).toBe( 1 )
+					expect( beat.errors.len() ).toBe( 0 )
+				} )
+
+				it( "sees nothing when captureTasks is false", () => {
+					boot( { captureTasks: false } )
+					ranTask( "nightly", "AppScheduler", 0, { type: "Feeds.Timeout", message: "x" } )
+					var beat = heartbeat()
+					expect( beat.keyExists( "tasks" ) ).toBeFalse()
+					expect( beat.errors.len() ).toBe( 0 )
+				} )
+
+				it( "does not count a run it did not see start", () => {
+					boot()
+					variables.tasks.schedulerAfterAnyTask( { task: new tests.helpers.FakeTask() } )
+					expect( heartbeat().keyExists( "tasks" ) ).toBeFalse()
+				} )
+
+				it( "never throws on an event it cannot read", () => {
+					boot()
+					variables.tasks.schedulerBeforeAnyTask( javacast( "null", "" ) )
+					variables.tasks.schedulerOnAnyTaskError( {} )
+					variables.tasks.schedulerAfterAnyTask( { task: "nope" } )
+					variables.tasks.schedulerAfterAnyTask( javacast( "null", "" ) )
+					expect( heartbeat().keyExists( "tasks" ) ).toBeFalse()
+				} )
+
+				it( "sends the interval's runs with the next heartbeat when one could not be delivered", () => {
+					boot()
+					variables.agent.reporter().cycle()
+					variables.stub.respond( "/api/v1/heartbeat", [ { status: 500 }, { status: 204 } ] )
+					ranTask( "nightly", "AppScheduler", 20 )
+					variables.agent.reporter().cycle()
+					ranTask( "nightly", "AppScheduler" )
+					var entry = next().tasks.byTask[ 1 ]
+					expect( entry.count ).toBe( 2 )
+					expect( entry.maxMs ).toBeGTE( 15 )
+				} )
+
+			} )
+
+		} )
+
+	}
+
+}

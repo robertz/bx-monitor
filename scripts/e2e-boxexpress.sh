@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # End to end on a real BoxExpress app (boxlang-express 0.2.31+): installs this
 # checkout and BoxExpress into a scratch BoxLang home, points the module at
-# examples/stub-collector.bxs, makes concurrent requests (some failing) and
-# prints what the collector received. Non-zero unless the requests arrive
-# under their route patterns and the thrown error arrives redacted.
+# examples/stub-collector.bxs, makes concurrent requests (some failing), has
+# the app make outbound HTTP calls and run a scheduler, and prints what the
+# collector received. Non-zero unless the requests arrive under their route
+# patterns, the thrown error arrives redacted, and the calls and task runs
+# arrive in a heartbeat.
 #   BOXEXPRESS_DIR  a boxlang-express checkout (default ../boxlang-express)
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -43,6 +45,7 @@ cat > "$WORK/home/config/boxlang.json" <<JSON
                 "slowRequestMs": 300,
                 "longRequestMs": 2000,
                 "slowQueryMs": 1,
+                "slowHttpMs": 300,
                 "diskPaths": [ "/" ]
             }
         }
@@ -82,6 +85,12 @@ app.get( "/boom", ( req, res ) => {
 app.get( "/handled", ( req, res ) => {
 	throw( type = "Demo.Missing", message = "no such thing" )
 } )
+app.get( "/calls/:id", ( req, res ) => {
+	var here = "http://127.0.0.1:" & server.system.environment.WEB_PORT
+	bx:http url="#here#/slow?token=abc123" result="local.answered" timeout=5;
+	bx:http url="http://127.0.0.1:1/nobody-home" result="local.refused" timeout=2;
+	res.json( { answered: answered.statusCode, refused: refused.statusCode } )
+} )
 app.use( ( err, req, res, next ) => {
 	if ( err.type == "Demo.Missing" ) {
 		res.status( 404 ).json( { error: true } )
@@ -89,8 +98,20 @@ app.use( ( err, req, res, next ) => {
 		next( err )
 	}
 } )
+schedulerStart( "E2EScheduler", "E2EScheduler", true )
 app.listen( val( server.system.environment.WEB_PORT ) )
 BXS
+cat > "$WORK/app/E2EScheduler.bx" <<'BX'
+class {
+	property name="scheduler";
+
+	function configure() {
+		scheduler.setSchedulerName( "E2EScheduler" )
+		scheduler.task( "works" ).call( () => { return "fine" } ).everySecond()
+		scheduler.task( "throws" ).call( () => { throw( type = "Demo.TaskFailure", message = "task boom password=hunter2" ) } ).everySecond()
+	}
+}
+BX
 
 boxlang examples/stub-collector.bxs "$COLLECTOR_PORT" 5 > "$WORK/collector.log" 2>&1 &
 COLLECTOR_PID=$!
@@ -112,6 +133,7 @@ curl -s -o /dev/null -m 3 "http://127.0.0.1:$WEB_PORT/handled"
 curl -s -o /dev/null -m 3 "http://127.0.0.1:$WEB_PORT/nowhere"
 curl -s -o /dev/null -m 3 "http://127.0.0.1:$WEB_PORT/slow"
 curl -s -o /dev/null -m 12 "http://127.0.0.1:$WEB_PORT/stuck" &
+echo "calls answered: $(curl -s -m 10 "http://127.0.0.1:$WEB_PORT/calls/7" | cut -c1-200)"
 if [[ "$HAS_DB" == 1 ]]; then
 	for i in 1 2 3; do
 		curl -s -m 5 "http://127.0.0.1:$WEB_PORT/db/$i"; echo
@@ -133,7 +155,8 @@ cat "$WORK/server.log"
 status=0
 for wanted in "POST /api/v1/register" "POST /api/v1/heartbeat" "POST /api/v1/deregister" \
 	"GET /feeds/:id" "GET /boom" "GET /handled" "GET <unmatched>" "Demo.Failure" \
-	"e2e-build-7" "gcCount" "inFlight" "slowest" "GET /slow" "bx-monitor.LongRequest" "GET /stuck"; do
+	"e2e-build-7" "gcCount" "inFlight" "slowest" "GET /slow" "bx-monitor.LongRequest" "GET /stuck" \
+	'"byHost"' '"127.0.0.1:1"' '"path" : "/slow"' '"byTask"' '"E2EScheduler"' "Demo.TaskFailure"; do
 	if grep -qF "$wanted" "$WORK/collector.log"; then
 		echo "ok: $wanted"
 	else
