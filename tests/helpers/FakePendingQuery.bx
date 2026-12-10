@@ -1,7 +1,8 @@
 /** Stands in for BoxLang's PendingQuery and its DataSource in a postQueryExecute event. */
 class {
 
-	function init( string sql = "", string name = "main", boolean inline = false ) {
+	function init( string sql = "", string name = "main", boolean inline = false, boolean pooling = true ) {
+		variables.pooling = arguments.pooling
 		variables.sql = arguments.sql
 		variables.dsName = arguments.name
 		variables.inline = arguments.inline
@@ -22,6 +23,18 @@ class {
 
 	function getOriginalName() {
 		return variables.dsName
+	}
+
+	function getUniqueName() {
+		return { getName: () => "unique_" & variables.dsName }
+	}
+
+	function isPoolingStarted() {
+		return variables.pooling
+	}
+
+	function getPoolStats() {
+		return { activeConnections: 1, idleConnections: 2, totalConnections: 3, pendingThreads: 0, maxConnections: 10, minConnections: 0 }
 	}
 
 }

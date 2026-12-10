@@ -1,5 +1,18 @@
 # Changelog
 
+**Unreleased**
+
+- Threads: each heartbeat counts the JVM's threads by state, and a deadlock is reported once as an error of type `bx-monitor.Deadlock` naming the threads in it. BoxLang's own `lock` is seen.
+- The machine: load average, processors, memory, open files against their limit, and a container's memory limit and use.
+- Connection pools: active, idle, waiting and maximum connections of every datasource that has run a query.
+- Failed queries: counted per datasource and listed with their SQL and the database's message, literals removed. Transactions rolled back are counted.
+- Requests answered with `4xx` and `5xx` are counted, in all and per route.
+- Log volume: warnings and errors written with `writeLog()` or `bx:log` are counted per log (`captureLogs`); no line is sent.
+- Configuration fingerprint: hashes of the runtime configuration, each of its sections and the JVM arguments, and the timezone, go with registration (`configFingerprint`), so a collector can show which server is configured differently.
+- Thread dump on request: a collector can answer a heartbeat with `{ "requests": [ "threadDump" ] }` and gets every thread's stack with the next one (`allowThreadDump`). The module still only makes outbound requests.
+- Fixed: a scheduled task's exception that the runtime hands over wrapped in "Error invoking Callable" is reported as the task's own.
+- Every new protocol field is optional and `protocolVersion` stays 1.
+
 **0.4.0**
 
 - Outbound HTTP calls: every call the app makes with BoxLang's HTTP client is counted and timed per host (`captureHttp`), a `5xx` or a call that got no answer counting as an error. A call slower than `slowHttpMs` (1000) is listed with its host, method, path and status; the query string and headers are never sent.

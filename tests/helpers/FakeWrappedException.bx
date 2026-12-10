@@ -1,0 +1,18 @@
+/** Stands in for the BoxRuntimeException the runtime wraps a scheduled task's own exception in. */
+class {
+
+	function init( required any cause, string message = "Error invoking Callable" ) {
+		variables.cause = arguments.cause
+		variables.said = arguments.message
+		return this
+	}
+
+	function getMessage() {
+		return variables.said
+	}
+
+	function getCause() {
+		return variables.cause
+	}
+
+}

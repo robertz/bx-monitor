@@ -24,7 +24,7 @@ class {
 				return
 			}
 			var names = namesOf( arguments.data.task ?: javacast( "null", "" ) )
-			server.bxMonitorAgent.taskFailed( names.scheduler, names.task, arguments.data.exception ?: javacast( "null", "" ) )
+			server.bxMonitorAgent.taskFailed( names.scheduler, names.task, ownException( arguments.data.exception ?: javacast( "null", "" ) ) )
 		} catch ( any e ) {
 		}
 	}
@@ -43,6 +43,23 @@ class {
 			server.bxMonitorAgent.taskEnded( names.scheduler, names.task )
 		} catch ( any e ) {
 		}
+	}
+
+	/** The runtime can hand over the task's exception inside its own "Error invoking Callable"; the cause is what the task threw. */
+	private any function ownException( any thrown ) {
+		if ( isNull( arguments.thrown ) ) {
+			return
+		}
+		try {
+			if ( left( toString( arguments.thrown.getMessage() ), 15 ) == "Error invoking " ) {
+				var cause = arguments.thrown.getCause()
+				if ( !isNull( cause ) ) {
+					return cause
+				}
+			}
+		} catch ( any e ) {
+		}
+		return arguments.thrown
 	}
 
 	private boolean function watching() {

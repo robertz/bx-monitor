@@ -224,6 +224,15 @@ class extends="testbox.system.BaseSpec" {
 					expect( beat.errors[ 1 ].context.task ).toBe( "nightly" )
 				} )
 
+				it( "reports the task's own exception when the runtime hands it over wrapped", () => {
+					boot()
+					ranTask( "nightly", "AppScheduler", 0, new tests.helpers.FakeWrappedException( { type: "Feeds.Timeout", message: "the feed never answered" } ) )
+					var beat = heartbeat()
+					expect( beat.errors.len() ).toBe( 1 )
+					expect( beat.errors[ 1 ].type ).toBe( "Feeds.Timeout" )
+					expect( beat.errors[ 1 ].message ).toBe( "the feed never answered" )
+				} )
+
 				it( "counts a failed run without reporting its exception when captureErrors is false", () => {
 					boot( { captureErrors: false } )
 					ranTask( "nightly", "AppScheduler", 0, { type: "Feeds.Timeout", message: "x" } )

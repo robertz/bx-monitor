@@ -7,10 +7,14 @@
  *   boxlang examples/stub-collector.bxs 9000 5   (port 9000, ask for a heartbeat every 5 s)
  *
  * then set collectorUrl to http://127.0.0.1:8089
+ *
+ * With STUB_ASK_THREAD_DUMP=1 in the environment it answers the first
+ * heartbeat by asking for a thread dump, which arrives with the next one.
  */
 args = cliGetArgs().positionals.filter( ( value ) => isNumeric( value ) )
 port = args.len() >= 1 ? val( args[ 1 ] ) : 8089
 intervalSec = args.len() >= 2 ? val( args[ 2 ] ) : 30
+askForDump = createObject( "java", "java.util.concurrent.atomic.AtomicBoolean" ).init( ( server.system.environment.STUB_ASK_THREAD_DUMP ?: "" ) == "1" )
 
 httpServer = createObject( "java", "com.sun.net.httpserver.HttpServer" )
 	.create( createObject( "java", "java.net.InetSocketAddress" ).init( "127.0.0.1", port ), 0 )
@@ -24,6 +28,11 @@ httpServer.createContext( "/", ( exchange ) => {
 		println( isJSON( sent ) ? jsonPrettify( sent ) : sent )
 		if ( path == "/api/v1/register" ) {
 			var body = '{"serverId":"stub","heartbeatIntervalSec":#intervalSec#}'.getBytes( "UTF-8" )
+			exchange.getResponseHeaders().set( "Content-Type", "application/json" )
+			exchange.sendResponseHeaders( 200, javacast( "long", arrayLen( body ) ) )
+			exchange.getResponseBody().write( body )
+		} else if ( path == "/api/v1/heartbeat" && askForDump.getAndSet( false ) ) {
+			var body = '{"requests":["threadDump"]}'.getBytes( "UTF-8" )
 			exchange.getResponseHeaders().set( "Content-Type", "application/json" )
 			exchange.sendResponseHeaders( 200, javacast( "long", arrayLen( body ) ) )
 			exchange.getResponseBody().write( body )

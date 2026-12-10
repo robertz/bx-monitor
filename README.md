@@ -84,6 +84,9 @@ Use `${env.NAME}` or `${env.NAME:default}` with a non-empty default. BoxLang 1.1
 | `captureHttp` | `true` | `false`: the HTTP calls the app makes are not counted or timed. |
 | `slowHttpMs` | `1000` | An outbound HTTP call slower than this is listed by itself (host, method, path, status), up to five per heartbeat. `0` lists none. |
 | `captureTasks` | `true` | `false`: scheduled task runs are not counted or timed, and a task that throws is not reported. |
+| `captureLogs` | `true` | `false`: the warnings and errors the app logs are not counted. |
+| `configFingerprint` | `true` | `false`: no hashes of the configuration go with registration. |
+| `allowThreadDump` | `true` | `false`: the collector cannot ask for a thread dump. With `errorDetail: "none"` it cannot either. |
 | `agentIdFile` | `""` | Where the agent id is kept. Empty means `<BoxLang home>/bx-monitor/agent-id`, or under CommandBox the server's folder (see [Agent id](#agent-id)). |
 
 ## See exactly what is sent
@@ -209,6 +212,27 @@ What a server does besides answering its own requests.
 
 What is sent of a call: the host, the method, the status, the time, and the path. Never the query string, a header, a body, or a user name and password written into the URL. The path is sent as it was called, so an id in it (`/v1/users/7`) is sent; it is cut to 200 characters and left out entirely with `errorDetail: "none"`.
 
+## Diagnosing a server
+
+What tells you why a server is slow or not answering.
+
+- **Threads.** Each heartbeat counts the JVM's threads by state: runnable, blocked, waiting, timed waiting, with the peak and the daemon count. Many blocked threads is a lock everyone is queuing for.
+- **Deadlocks.** Threads that wait on each other for ever are reported once, as an error of type `bx-monitor.Deadlock` that names them and shows where each is. BoxLang's own `lock` is seen, not only Java locks. The count stays in every heartbeat for as long as the deadlock lasts.
+- **The machine.** Load average, processors, total and free memory, open files against their limit, and system CPU. In a container, its memory limit and use (cgroup v1 and v2), which the heap figures do not show. Each is left out where the platform does not give it.
+- **Connection pools.** For every datasource that has run a query: connections in use, idle, the pool's maximum, and how many threads are waiting for one. Threads waiting with the pool at its maximum is a server that hangs with an idle CPU.
+- **Failed queries.** A query the database refused is counted per datasource and listed with its SQL and what the database said, whether or not the app caught the exception. Transactions rolled back are counted.
+- **How requests were answered.** `4xx` and `5xx` answers are counted, in all and per route, so a scanner or a broken client can be told from a failing server.
+- **Log volume.** Warnings and errors written with `writeLog()` or `bx:log` are counted per log name. A line a logger writes directly (the runtime's own logging) is not announced by BoxLang and is not counted.
+- **Configuration fingerprint.** Registration carries a hash of the runtime configuration, one per section of it (`datasources`, `caches`, `modules`, …), one of the JVM arguments, and the timezone. Two servers that should be the same and are not differ in a hash, and the section says where.
+- **A thread dump when the collector asks.** A collector can answer a heartbeat by asking for one; it goes out with the next heartbeat, once. The module still opens no listener: the request rides on the answer to a request the module made.
+
+What is sent, and what is not:
+
+- A failed query's SQL is treated like a slow query's. The database's message has every quoted string and number replaced by `?` (`Duplicate entry 'bob@example.com'` leaves as `Duplicate entry ?`), then goes through the redaction settings. With `errorDetail: "none"` neither is sent.
+- Of a log line only its level and log name are read. The text is never sent.
+- The fingerprint is hashes only (16 hexadecimal characters of a SHA-256). No setting's value leaves the server, but someone who can guess a whole section's content can confirm the guess, so set `configFingerprint: false` if that matters to you. A section that holds a path or a port differs between servers that are otherwise the same.
+- A thread dump is thread names, states, lock names and stack frames: no variable's value. It is at most 300 threads and about 250,000 characters, each stack cut to `maxStackFrames`.
+
 ## How it works
 
 - **One background thread** runs the reporting loop, and no request thread ever touches the network. `onRuntimeStart` starts the loop. The module's `onUnload`, or a JVM shutdown hook when the process is stopped by a signal without unloading its modules (a BoxExpress app), stops it, waits up to a second for a cycle that is under way, and sends the goodbye with a 2 second limit; nothing is sent after the goodbye.
@@ -237,7 +261,8 @@ On BoxLang 1.19.0 (`scripts/e2e.sh` runs this against MiniServer):
 - CLI scripts also announce request events; they are not counted as requests.
 - Listening for BoxExpress's events when BoxExpress isn't installed is harmless.
 - Outbound calls and scheduled tasks arrive from MiniServer: a `bx:http` call that was answered and one that was refused, and a scheduler's tasks with the exception of the one that throws. A refused call fires `onHTTPError` and not `onHTTPResponse`. Not yet run under CommandBox.
-- On boxlang-express 0.2.32 (`scripts/e2e-boxexpress.sh`): requests arrive under their route pattern, concurrent ones are all counted, thrown errors arrive redacted, and `SIGTERM` sends the goodbye. Outbound calls and a scheduler's task runs arrive too, a slow call under the route pattern of the request that made it.
+- Thread states, the machine's figures, the fingerprint, log counts, `4xx` counts and a thread dump the stub collector asked for arrive from MiniServer. A deadlock between two BoxLang `lock`s is found by the JVM's own detection.
+- On boxlang-express 0.2.32 (`scripts/e2e-boxexpress.sh`): requests arrive under their route pattern, concurrent ones are all counted, thrown errors arrive redacted, and `SIGTERM` sends the goodbye. Outbound calls and a scheduler's task runs arrive too, a slow call under the route pattern of the request that made it. With bx-derby installed: the connection pool of an inline datasource, a failed query with its literals removed, and a rolled-back transaction.
 - On CommandBox 6.3.5 with BoxLang 1.20.0 and a ColdBox 8.2 app: `runtimeType` is `commandbox`, registration, heartbeats and checks arrive, requests arrive under their ColdBox route pattern, errors ColdBox's handler caught arrive redacted, and `box server stop` sends the goodbye.
 
 ## BoxExpress

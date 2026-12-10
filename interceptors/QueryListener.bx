@@ -3,6 +3,10 @@
  * written is taken (pendingQuery.getOriginalSql()): the event's own sql has
  * the parameter values put into it. A query of queries has no datasource and
  * is not database time, so it is not counted.
+ *
+ * A query that failed fires onQueryExecuteError instead, with the same
+ * pendingQuery and the exception. Each datasource seen is handed to the agent
+ * so its connection pool can be read when a heartbeat is built.
  */
 class {
 
@@ -31,9 +35,78 @@ class {
 					written = toString( pending.getOriginalSql() )
 				} catch ( any e ) {
 				}
+				server.bxMonitorAgent.sawDatasource( keyOf( source, name ), name, source )
 			}
 			server.bxMonitorAgent.recordQuery( name, took, written )
 		} catch ( any e ) {
+		}
+	}
+
+	function onQueryExecuteError( data ) {
+		try {
+			if ( !server.keyExists( "bxMonitorAgent" ) || !server.bxMonitorAgent.isActive() ) {
+				return
+			}
+			var took = arguments.data.executionTime ?: ""
+			if ( !isNumeric( took ) ) {
+				return
+			}
+			var pending = arguments.data.pendingQuery
+			var source = pending.getDataSource()
+			if ( isNull( source ) || ( isStruct( source ) && !isObject( source ) ) ) {
+				return
+			}
+			var name = nameOf( source )
+			var written = ""
+			try {
+				written = toString( pending.getOriginalSql() )
+			} catch ( any e ) {
+			}
+			server.bxMonitorAgent.sawDatasource( keyOf( source, name ), name, source )
+			server.bxMonitorAgent.recordQueryError( name, took, written, said( arguments.data.exception ?: javacast( "null", "" ) ) )
+		} catch ( any e ) {
+		}
+	}
+
+	/** A rollback to a savepoint undoes part of a transaction and is not counted. */
+	function onTransactionRollback( data ) {
+		try {
+			if ( !server.keyExists( "bxMonitorAgent" ) || !server.bxMonitorAgent.isActive() ) {
+				return
+			}
+			var partial = false
+			try {
+				partial = !isNull( arguments.data.savepoint )
+			} catch ( any e ) {
+			}
+			if ( !partial ) {
+				server.bxMonitorAgent.recordRollback()
+			}
+		} catch ( any e ) {
+		}
+	}
+
+	private string function said( any thrown ) {
+		if ( isNull( arguments.thrown ) ) {
+			return ""
+		}
+		try {
+			return toString( arguments.thrown.message )
+		} catch ( any e ) {
+		}
+		try {
+			return toString( arguments.thrown.getMessage() )
+		} catch ( any e ) {
+			return ""
+		}
+	}
+
+	/** What tells this datasource from another of the same name: two inline ones are both <inline>. */
+	private string function keyOf( required any source, required string name ) {
+		try {
+			return toString( arguments.source.getUniqueName().getName() )
+		} catch ( any e ) {
+			return arguments.name
 		}
 	}
 

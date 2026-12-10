@@ -1,0 +1,27 @@
+/**
+ * Counts the warnings and errors the app logs, per log, from the runtime's
+ * logMessage (announced for writeLog() and bx:log; a line a logger writes
+ * directly is not announced). The line itself is never read.
+ */
+class {
+
+	function configure() {
+	}
+
+	function logMessage( data ) {
+		try {
+			if ( !server.keyExists( "bxMonitorAgent" ) || !server.bxMonitorAgent.isActive() ) {
+				return
+			}
+			var level = lCase( trim( toString( arguments.data.type ?: "" ) ) )
+			var isError = level == "error" || level == "fatal"
+			if ( !isError && level != "warning" && level != "warn" ) {
+				return
+			}
+			var name = arguments.data.log ?: ""
+			server.bxMonitorAgent.recordLog( isSimpleValue( name ) ? toString( name ) : "", isError )
+		} catch ( any e ) {
+		}
+	}
+
+}
