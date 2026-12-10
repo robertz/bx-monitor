@@ -8,6 +8,8 @@ class {
 
 	static {
 		STARTED_KEY = "bxMonitorStartedAt"
+		// what an app.schedule() job is listed under: BoxExpress names jobs but has no schedulers
+		EXPRESS_SCHEDULER = "BoxExpress"
 	}
 
 	function init( required struct settings, any log, string agentVersion = "0.1.0" ) {
@@ -423,6 +425,28 @@ class {
 				return
 			}
 			variables.taskRuns.record( arguments.scheduler, arguments.task, ( variables.clock.nanoTime() - startedAt ) / 1000000, !isNull( threw ) )
+		} catch ( any e ) {
+		}
+	}
+
+	/** A BoxExpress app.schedule() job threw; jobEnded() follows and counts the run. */
+	void function jobFailed( string name = "", any exception ) {
+		if ( !variables.active || !variables.captureTasks || !variables.captureErrors || !len( arguments.name ) || isNull( arguments.exception ) ) {
+			return
+		}
+		try {
+			variables.errors.capture( arguments.exception, { "scheduler": static.EXPRESS_SCHEDULER, "task": arguments.name } )
+		} catch ( any e ) {
+		}
+	}
+
+	/** A run of a BoxExpress app.schedule() job, timed by BoxExpress itself. */
+	void function jobEnded( string name = "", numeric durationMs = 0, boolean failed = false ) {
+		if ( !variables.active || !variables.captureTasks || !len( arguments.name ) ) {
+			return
+		}
+		try {
+			variables.taskRuns.record( static.EXPRESS_SCHEDULER, arguments.name, arguments.durationMs, arguments.failed )
 		} catch ( any e ) {
 		}
 	}

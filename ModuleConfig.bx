@@ -68,7 +68,7 @@ class {
 
 		// A listener is only bound to points that exist when it is registered, and
 		// BoxExpress declares its own on first use, which is after this module loads.
-		customInterceptionPoints = [ "onExpressRequestStart", "onExpressRequestEnd", "onExpressError" ];
+		customInterceptionPoints = [ "onExpressRequestStart", "onExpressRequestEnd", "onExpressError", "onExpressJobError", "onExpressJobEnd" ];
 
 		interceptors = [
 			{ class: "interceptors.RuntimeListener", properties: {} },
