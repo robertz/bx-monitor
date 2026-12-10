@@ -1,6 +1,6 @@
 # Changelog
 
-**Unreleased**
+**0.6.0**
 
 - BoxExpress `app.schedule()` jobs are counted and timed like scheduled tasks, under the scheduler name `BoxExpress`, and a job that throws is reported as an error with `{ scheduler, task }` as its context. They fire none of BoxLang's scheduler events, so until now they weren't seen at all. Needs boxlang-express 0.2.33 or later; on an older one nothing changes.
 - No protocol change: the runs arrive in the existing `tasks` field.
