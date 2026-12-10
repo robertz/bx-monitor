@@ -1,6 +1,6 @@
 # Changelog
 
-**Unreleased**
+**0.5.0**
 
 - Threads: each heartbeat counts the JVM's threads by state, and a deadlock is reported once as an error of type `bx-monitor.Deadlock` naming the threads in it. BoxLang's own `lock` is seen.
 - The machine: load average, processors, memory, open files against their limit, and a container's memory limit and use.
