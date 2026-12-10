@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# End to end on a real BoxExpress app (boxlang-express 0.2.31+): installs this
+# End to end on a real BoxExpress app (boxlang-express 0.2.33+): installs this
 # checkout and BoxExpress into a scratch BoxLang home, points the module at
 # examples/stub-collector.bxs, makes concurrent requests (some failing), has
-# the app make outbound HTTP calls and run a scheduler, and prints what the
-# collector received. Non-zero unless the requests arrive under their route
-# patterns, the thrown error arrives redacted, and the calls and task runs
-# arrive in a heartbeat.
+# the app make outbound HTTP calls, run a scheduler and app.schedule() jobs, and
+# prints what the collector received. Non-zero unless the requests arrive under
+# their route patterns, the thrown error arrives redacted, and the calls, task
+# runs and job runs arrive in a heartbeat.
 #   BOXEXPRESS_DIR  a boxlang-express checkout (default ../boxlang-express)
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -113,6 +113,8 @@ app.use( ( err, req, res, next ) => {
 	}
 } )
 schedulerStart( "E2EScheduler", "E2EScheduler", true )
+app.schedule( 1000, () => { return "fine" }, { name: "job-works" } )
+app.schedule( 1000, () => { throw( type = "Demo.JobFailure", message = "job boom password=hunter2" ) }, { name: "job-throws" } )
 app.listen( val( server.system.environment.WEB_PORT ) )
 BXS
 cat > "$WORK/app/E2EScheduler.bx" <<'BX'
@@ -172,6 +174,7 @@ for wanted in "POST /api/v1/register" "POST /api/v1/heartbeat" "POST /api/v1/der
 	"GET /feeds/:id" "GET /boom" "GET /handled" "GET <unmatched>" "Demo.Failure" \
 	"e2e-build-7" "gcCount" "inFlight" "slowest" "GET /slow" "bx-monitor.LongRequest" "GET /stuck" \
 	'"byHost"' '"127.0.0.1:1"' '"path" : "/slow"' '"byTask"' '"E2EScheduler"' "Demo.TaskFailure" \
+	'"BoxExpress"' '"job-works"' '"job-throws"' "Demo.JobFailure" \
 	'"threads"' '"os"' '"fingerprint"' '"status4xx"' '"status5xx"'; do
 	if grep -qF "$wanted" "$WORK/collector.log"; then
 		echo "ok: $wanted"

@@ -3,6 +3,10 @@
  * then schedulerOnAnyTaskError when the task threw, then schedulerAfterAnyTask
  * either way, all on the thread that runs the task. Its own task stats are
  * not yet updated when these fire, so the run is timed here.
+ *
+ * BoxExpress app.schedule() jobs fire none of those. From 0.2.33 they announce
+ * onExpressJobError { name, exception } and then onExpressJobEnd
+ * { name, durationMs, failed }, already timed.
  */
 class {
 
@@ -43,6 +47,36 @@ class {
 			server.bxMonitorAgent.taskEnded( names.scheduler, names.task )
 		} catch ( any e ) {
 		}
+	}
+
+	function onExpressJobError( data ) {
+		try {
+			if ( watching() ) {
+				server.bxMonitorAgent.jobFailed( jobName( arguments.data ), ownException( arguments.data.exception ?: javacast( "null", "" ) ) )
+			}
+		} catch ( any e ) {
+		}
+	}
+
+	function onExpressJobEnd( data ) {
+		try {
+			if ( !watching() ) {
+				return
+			}
+			var took = arguments.data.durationMs ?: ""
+			var failed = arguments.data.failed ?: false
+			server.bxMonitorAgent.jobEnded(
+				jobName( arguments.data ),
+				isNumeric( took ) ? max( took, 0 ) : 0,
+				isBoolean( failed ) && failed
+			)
+		} catch ( any e ) {
+		}
+	}
+
+	private string function jobName( any data ) {
+		var name = arguments.data.name ?: ""
+		return isSimpleValue( name ) ? left( trim( toString( name ) ), 200 ) : ""
 	}
 
 	/** The runtime can hand over the task's exception inside its own "Error invoking Callable"; the cause is what the task threw. */

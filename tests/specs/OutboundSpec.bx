@@ -41,6 +41,14 @@ class extends="testbox.system.BaseSpec" {
 		variables.tasks.schedulerAfterAnyTask( { task: task, result: createObject( "java", "java.util.Optional" ).empty() } )
 	}
 
+	/** As BoxExpress 0.2.33 announces a run of an app.schedule() job. */
+	function ranJob( string name = "alerts", numeric ms = 12, any failure ) {
+		if ( !isNull( arguments.failure ) ) {
+			variables.tasks.onExpressJobError( { name: arguments.name, exception: arguments.failure } )
+		}
+		variables.tasks.onExpressJobEnd( { name: arguments.name, durationMs: arguments.ms, failed: !isNull( arguments.failure ) } )
+	}
+
 	function heartbeat() {
 		variables.agent.reporter().cycle()
 		variables.agent.reporter().cycle()
@@ -274,6 +282,92 @@ class extends="testbox.system.BaseSpec" {
 					var entry = next().tasks.byTask[ 1 ]
 					expect( entry.count ).toBe( 2 )
 					expect( entry.maxMs ).toBeGTE( 15 )
+				} )
+
+			} )
+
+			describe( "BoxExpress app.schedule() jobs", () => {
+
+				it( "are counted and timed under the BoxExpress scheduler, with the time BoxExpress measured", () => {
+					boot()
+					ranJob( "alerts", 30 )
+					ranJob( "alerts", 10 )
+					ranJob( "retention", 5 )
+					var byTask = heartbeat().tasks.byTask
+					expect( byTask.len() ).toBe( 2 )
+					expect( byTask[ 1 ].scheduler ).toBe( "BoxExpress" )
+					expect( byTask[ 1 ].name ).toBe( "alerts" )
+					expect( byTask[ 1 ].count ).toBe( 2 )
+					expect( byTask[ 1 ].errorCount ).toBe( 0 )
+					expect( byTask[ 1 ].totalMs ).toBe( 40 )
+					expect( byTask[ 1 ].maxMs ).toBe( 30 )
+					expect( byTask[ 2 ].name ).toBe( "retention" )
+				} )
+
+				it( "sit beside BoxLang scheduler tasks of the same name", () => {
+					boot()
+					ranJob( "nightly" )
+					ranTask( "nightly", "AppScheduler" )
+					var byTask = heartbeat().tasks.byTask
+					expect( byTask.len() ).toBe( 2 )
+					expect( byTask.map( ( t ) => t.scheduler ) ).toBe( [ "AppScheduler", "BoxExpress" ] )
+				} )
+
+				it( "count a run that threw as an error and report its exception with the scheduler and job", () => {
+					boot()
+					ranJob( "alerts", 3, { type: "Alerts.Webhook", message: "the webhook answered 500" } )
+					ranJob( "alerts", 3 )
+					var beat = heartbeat()
+					expect( beat.tasks.byTask[ 1 ].count ).toBe( 2 )
+					expect( beat.tasks.byTask[ 1 ].errorCount ).toBe( 1 )
+					expect( beat.errors.len() ).toBe( 1 )
+					expect( beat.errors[ 1 ].type ).toBe( "Alerts.Webhook" )
+					expect( beat.errors[ 1 ].context.scheduler ).toBe( "BoxExpress" )
+					expect( beat.errors[ 1 ].context.task ).toBe( "alerts" )
+				} )
+
+				it( "report the job's own exception when it arrives wrapped", () => {
+					boot()
+					ranJob( "alerts", 1, new tests.helpers.FakeWrappedException( { type: "Alerts.Webhook", message: "refused" } ) )
+					var beat = heartbeat()
+					expect( beat.errors[ 1 ].type ).toBe( "Alerts.Webhook" )
+					expect( beat.errors[ 1 ].message ).toBe( "refused" )
+				} )
+
+				it( "count a failed run without its exception when captureErrors is false", () => {
+					boot( { captureErrors: false } )
+					ranJob( "alerts", 1, { type: "Alerts.Webhook", message: "x" } )
+					var beat = heartbeat()
+					expect( beat.tasks.byTask[ 1 ].errorCount ).toBe( 1 )
+					expect( beat.errors.len() ).toBe( 0 )
+				} )
+
+				it( "are not seen when captureTasks is false", () => {
+					boot( { captureTasks: false } )
+					ranJob( "alerts", 1, { type: "Alerts.Webhook", message: "x" } )
+					var beat = heartbeat()
+					expect( beat.keyExists( "tasks" ) ).toBeFalse()
+					expect( beat.errors.len() ).toBe( 0 )
+				} )
+
+				it( "never throw on an event they cannot read", () => {
+					boot()
+					variables.tasks.onExpressJobError( javacast( "null", "" ) )
+					variables.tasks.onExpressJobError( {} )
+					variables.tasks.onExpressJobError( { name: [ "x" ], exception: "nope" } )
+					variables.tasks.onExpressJobEnd( javacast( "null", "" ) )
+					variables.tasks.onExpressJobEnd( {} )
+					variables.tasks.onExpressJobEnd( { name: { a: 1 }, durationMs: 5 } )
+					expect( heartbeat().keyExists( "tasks" ) ).toBeFalse()
+				} )
+
+				it( "take a duration that isn't a number as 0, and a run as failed only when failed is true", () => {
+					boot()
+					variables.tasks.onExpressJobEnd( { name: "alerts", durationMs: "soon", failed: "maybe" } )
+					var entry = heartbeat().tasks.byTask[ 1 ]
+					expect( entry.count ).toBe( 1 )
+					expect( entry.totalMs ).toBe( 0 )
+					expect( entry.errorCount ).toBe( 0 )
 				} )
 
 			} )
