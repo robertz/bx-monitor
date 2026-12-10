@@ -6,7 +6,7 @@
  */
 class {
 
-	this.version     = "0.3.0";
+	this.version     = "0.4.0";
 	this.mapping     = "bxMonitor";
 	this.author      = "Robert Zehnder";
 	this.description = "Outbound-only monitoring: heartbeats, checks, request stats and redacted errors pushed to a self-hosted collector.";

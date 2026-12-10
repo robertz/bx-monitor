@@ -18,11 +18,13 @@ BoxLang 1.19.0 or later. No other dependencies.
 
 ## Install
 
+From 0.4.0 the package is private on ForgeBox as `bx-monitor@robertz`. With CommandBox, signed in (`box forgebox login`) to a ForgeBox account that has access to it:
+
 ```bash
-install-bx-module bx-monitor
+box install bx-monitor@robertz
 ```
 
-or, with CommandBox, `box install bx-monitor`.
+The public `bx-monitor` package stays at 0.3.0.
 
 Installed but not configured, the module logs one line (`bx-monitor is disabled: no collectorUrl is set`) and does nothing else.
 

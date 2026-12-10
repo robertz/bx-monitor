@@ -1,10 +1,11 @@
 # Changelog
 
-**Unreleased**
+**0.4.0**
 
 - Outbound HTTP calls: every call the app makes with BoxLang's HTTP client is counted and timed per host (`captureHttp`), a `5xx` or a call that got no answer counting as an error. A call slower than `slowHttpMs` (1000) is listed with its host, method, path and status; the query string and headers are never sent.
 - Scheduled tasks: each task's runs are counted and timed per scheduler and task (`captureTasks`), and a run that throws is reported as an error with the scheduler and task as its context.
 - The protocol's new `http` and `tasks` fields are optional and `protocolVersion` stays 1.
+- The package is now private on ForgeBox as `bx-monitor@robertz`; the public `bx-monitor` stays at 0.3.0.
 
 **0.3.0**
 

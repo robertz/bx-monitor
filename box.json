@@ -2,7 +2,7 @@
     "name":"BxMonitor",
     "version":"0.3.0",
     "author":"Robert Zehnder",
-    "slug":"bx-monitor",
+    "slug":"bx-monitor@robertz",
     "shortDescription":"Outbound-only monitoring for any BoxLang server: pushes registration, heartbeats, checks, request stats and redacted errors to a collector you host yourself.",
     "type":"boxlang-modules",
     "keywords":[
@@ -21,7 +21,7 @@
         "minimumVersion":"1.19.0",
         "moduleName":"bxMonitor"
     },
-    "private":false,
+    "private":true,
     "license":[
         {
             "type":"MIT",
