@@ -8,5 +8,6 @@ if [[ ! -e .tmp/bxhome-compat/modules/bx-compat-cfml ]]; then
 fi
 for home in bxhome bxhome-compat; do
   echo "== specs in .tmp/$home"
-  boxlang --bx-home ".tmp/$home" run-tests.bxs
+  # a BOXLANG_HOME in the environment (GitHub's setup-boxlang sets one) wins over --bx-home
+  BOXLANG_HOME="$PWD/.tmp/$home" boxlang --bx-home ".tmp/$home" run-tests.bxs
 done

@@ -149,6 +149,10 @@ class extends="testbox.system.BaseSpec" {
 					expect( machine.memoryTotalBytes ).toBeGT( 0 )
 					expect( machine.openFiles ).toBeGT( 0 )
 					expect( machine.maxFiles ).toBeGTE( machine.openFiles )
+				} )
+
+				it( "says nothing about a container where there is no cgroup memory file", () => {
+					var machine = new bxModules.bxMonitor.models.Vitals( {}, variables.folder ).machine()
 					expect( machine.keyExists( "container" ) ).toBeFalse()
 				} )
 

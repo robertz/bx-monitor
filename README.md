@@ -18,13 +18,37 @@ BoxLang 1.19.0 or later. No other dependencies.
 
 ## Install
 
-From 0.4.0 the package is private on ForgeBox as `bx-monitor@robertz`. With CommandBox, signed in (`box forgebox login`) to a ForgeBox account that has access to it:
+The module is installed from [GitHub](https://github.com/robertz/bx-monitor). It goes in a folder named `bx-monitor` inside the `modules` folder of your BoxLang home: `~/.boxlang/modules` unless you have set another, and under CommandBox the server's own home. The [releases](https://github.com/robertz/bx-monitor/releases) list the versions; each is a tag (`v0.6.0`).
+
+With git:
 
 ```bash
-box install bx-monitor@robertz
+git clone --depth 1 --branch v0.6.0 https://github.com/robertz/bx-monitor.git ~/.boxlang/modules/bx-monitor
 ```
 
-The public `bx-monitor` package stays at 0.3.0.
+Without git, from the release's source archive:
+
+```bash
+mkdir -p ~/.boxlang/modules/bx-monitor
+```
+
+```bash
+curl -sL https://github.com/robertz/bx-monitor/archive/refs/tags/v0.6.0.tar.gz | tar -xz --strip-components 1 -C ~/.boxlang/modules/bx-monitor
+```
+
+Restart BoxLang afterwards; a module is loaded when the runtime starts. To move a git install to another version:
+
+```bash
+git -C ~/.boxlang/modules/bx-monitor fetch --depth 1 origin tag v0.6.0
+```
+
+```bash
+git -C ~/.boxlang/modules/bx-monitor checkout v0.6.0
+```
+
+The checkout also holds the specs, scripts and docs. BoxLang loads only `ModuleConfig.bx` and what it names, so they do no harm; delete `tests` and `scripts` if you want them gone.
+
+`box install robertz/bx-monitor#v0.6.0` is not recommended: CommandBox installs it into whichever BoxLang home it finds, under a folder named after the package rather than `bx-monitor`.
 
 Installed but not configured, the module logs one line (`bx-monitor is disabled: no collectorUrl is set`) and does nothing else.
 
@@ -316,6 +340,8 @@ box install
 bash scripts/test.sh
 bash scripts/e2e.sh
 ```
+
+`box install` fetches what the specs need (TestBox and `bx-compat-cfml`) with [CommandBox](https://commandbox.ortusbooks.com/). Every pull request and every push to `main` runs the specs and `scripts/e2e.sh` on GitHub Actions (`.github/workflows/ci.yml`), on Linux with BoxLang 1.19.0. The specs that time the module give themselves more room there (`BX_MONITOR_SPEC_SLOWDOWN`).
 
 `scripts/test.sh` runs the TestBox specs twice, in a plain BoxLang home and in one with `bx-compat-cfml`. `scripts/e2e.sh` installs this checkout into a scratch home, runs MiniServer against the stub collector, and fails unless a register, a heartbeat and a deregister arrived and no secret from a deliberately failing request did. `scripts/e2e-boxexpress.sh` does the same with a BoxExpress app, from a boxlang-express checkout beside this one (or `BOXEXPRESS_DIR`).
 

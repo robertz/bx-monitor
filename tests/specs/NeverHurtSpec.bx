@@ -26,6 +26,12 @@ class extends="testbox.system.BaseSpec" {
 		return getTickCount() - started
 	}
 
+	/** A time limit, stretched by BX_MONITOR_SPEC_SLOWDOWN where the machine is slower than a developer's (CI sets it). */
+	function within( required numeric ms ) {
+		var factor = val( server.system.environment.BX_MONITOR_SPEC_SLOWDOWN ?: 1 )
+		return arguments.ms * ( factor >= 1 ? factor : 1 )
+	}
+
 	function run() {
 
 		describe( "Never hurt the host", () => {
@@ -49,7 +55,7 @@ class extends="testbox.system.BaseSpec" {
 				agent.start()
 				var took = getTickCount() - started
 				println( "[never-hurt] start() with a black-hole collector: #took# ms" )
-				expect( took ).toBeLT( 200 )
+				expect( took ).toBeLT( within( 200 ) )
 			} )
 
 			it( "10,000 timed requests take under 1 s while the reporter is stuck on the black hole", () => {
@@ -62,7 +68,7 @@ class extends="testbox.system.BaseSpec" {
 				var inertMs = timeRequests( inert, 10000 )
 				var activeMs = timeRequests( active, 10000 )
 				println( "[never-hurt] 10,000 requestStarted/requestEnded pairs: #activeMs# ms active with a black-hole collector (#numberFormat( activeMs / 10, '0.00' )# microseconds each), #inertMs# ms when disabled" )
-				expect( activeMs ).toBeLT( 1000 )
+				expect( activeMs ).toBeLT( within( 1000 ) )
 			} )
 
 			it( "captureError takes under 5 ms each while the reporter is stuck on the black hole", () => {
@@ -81,7 +87,7 @@ class extends="testbox.system.BaseSpec" {
 				}
 				var took = getTickCount() - started
 				println( "[never-hurt] 1,000 captureError calls: #took# ms (#numberFormat( took / 1000, '0.000' )# ms each)" )
-				expect( took ).toBeLT( 5000 )
+				expect( took ).toBeLT( within( 5000 ) )
 			} )
 
 			it( "cycles against the black hole give up at the timeout and never throw", () => {
@@ -117,7 +123,7 @@ class extends="testbox.system.BaseSpec" {
 				agent.shutdown()
 				var took = getTickCount() - started
 				println( "[never-hurt] shutdown() with a black-hole collector: #took# ms" )
-				expect( took ).toBeLT( 3000 )
+				expect( took ).toBeLT( within( 3000 ) )
 			} )
 
 		} )
