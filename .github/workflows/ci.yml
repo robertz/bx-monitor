@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Specs and MiniServer end to end
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # the timing specs' limits are for a developer's machine; a shared runner is slower
+      BX_MONITOR_SPEC_SLOWDOWN: "5"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up BoxLang and CommandBox
+        uses: ortus-boxlang/setup-boxlang@main
+        with:
+          version: "1.19.0"
+          with-commandbox: true
+
+      - name: Install TestBox and bx-compat-cfml
+        run: box install
+
+      - name: Specs, in a plain home and one with bx-compat-cfml
+        run: bash scripts/test.sh
+
+      - name: MiniServer against the stub collector
+        run: bash scripts/e2e.sh
+
+      - name: Keep the logs when something failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-logs
+          path: .tmp/e2e/*.log
+          if-no-files-found: ignore
