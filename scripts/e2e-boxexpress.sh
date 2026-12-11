@@ -131,7 +131,7 @@ BX
 
 boxlang examples/stub-collector.bxs "$COLLECTOR_PORT" 5 > "$WORK/collector.log" 2>&1 &
 COLLECTOR_PID=$!
-( cd "$WORK/app" && BX_MONITOR_URL="http://127.0.0.1:$COLLECTOR_PORT" BX_MONITOR_KEY="e2e-key" WEB_PORT="$WEB_PORT" \
+( cd "$WORK/app" && BOXLANG_HOME="$WORK/home" BX_MONITOR_URL="http://127.0.0.1:$COLLECTOR_PORT" BX_MONITOR_KEY="e2e-key" WEB_PORT="$WEB_PORT" \
 	exec boxlang --bx-home "$WORK/home" server.bxs ) > "$WORK/server.log" 2>&1 &
 SERVER_PID=$!
 trap 'kill $SERVER_PID $COLLECTOR_PID 2>/dev/null' EXIT
